@@ -83,10 +83,12 @@ const TREND_ALERT_DAYS_TO_FULL: u32 = 30;
 const TREND_WINDOW_DAYS: f64 = 7.0;
 
 /// One shared deadline covers every advisory/actuation scan in a watch run.
-const WATCH_SCAN_BUDGET_SECS: u64 = 5;
+/// Raised from 5s/5k: at the old cap the auto-reclaim scan of a 1.8 TB home
+/// never finished, so it freed 0 bytes on every tick while the disk filled.
+const WATCH_SCAN_BUDGET_SECS: u64 = 120;
 /// Includes walk callbacks and post-processing checkpoints, so the number of
 /// retained paths is strictly lower than this cap.
-const WATCH_SCAN_MAX_WORK: u64 = 5_000;
+const WATCH_SCAN_MAX_WORK: u64 = 500_000;
 const TRUEUP_RETRY_BACKOFF_SECS: i64 = 6 * 60 * 60;
 
 /// Trend alerts are a forecast, so they re-nag slowly: once a day while the
