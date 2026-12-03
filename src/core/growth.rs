@@ -189,10 +189,13 @@ pub fn folder_for(
     Some(folder)
 }
 
-/// Most folders queued for re-measure at once. Beyond it, new folders under a
-/// world-writable root are dropped (folders with history still queue), so a
-/// flood of loose files in /private/tmp cannot grow the state without bound.
+/// Most new folders queued for re-measure at once under a world-writable root,
+/// so a flood of loose files in /private/tmp cannot crowd out home folders.
 const MAX_PENDING: usize = MAX_TRACKED_FOLDERS;
+/// Hard cap for new folders under the user's own roots. Folders with history
+/// always queue, and those are bounded by MAX_TRACKED_FOLDERS, so pending never
+/// exceeds this cap plus MAX_TRACKED_FOLDERS.
+const MAX_PENDING_TRUSTED: usize = MAX_PENDING * 4;
 
 fn queue_change(
     roots: &[WatchRoot],
@@ -205,7 +208,12 @@ fn queue_change(
         let untrusted = roots
             .iter()
             .any(|r| r.world_writable && folder.starts_with(&r.path));
-        if !untrusted || pending.len() < MAX_PENDING || samples.contains_key(&folder) {
+        let cap = if untrusted {
+            MAX_PENDING
+        } else {
+            MAX_PENDING_TRUSTED
+        };
+        if pending.len() < cap || samples.contains_key(&folder) {
             pending.insert(folder);
         }
     };
@@ -576,6 +584,25 @@ mod tests {
         }
         change(PathBuf::from("/Users/t/.hermes/sessions/new.db"));
         assert!(pending.contains(Path::new("/Users/t/.hermes/sessions")));
+    }
+
+    #[test]
+    fn a_flood_under_a_trusted_root_is_still_bounded() {
+        let cfg = GrowthConfig::for_home(Path::new("/Users/t"));
+        let mut pending = BTreeSet::new();
+        for i in 0..MAX_PENDING * 5 {
+            queue_change(
+                &cfg.roots,
+                &BTreeSet::new(),
+                &BTreeMap::new(),
+                &mut pending,
+                Change::Path {
+                    path: PathBuf::from(format!("/Users/t/shared/d{i}/x")),
+                    is_dir: false,
+                },
+            );
+        }
+        assert_eq!(pending.len(), MAX_PENDING_TRUSTED);
     }
 
     #[test]
