@@ -707,11 +707,20 @@ fn growth_lines(home: &Path, top: &[velocity::Grower]) -> Vec<String> {
                 Ok(rel) => format!("~/{}", rel.display()),
                 Err(_) => g.path.display().to_string(),
             };
-            // Anyone can name a file in /private/tmp; never print raw escapes.
+            // Anyone can name a file in /private/tmp; never print raw escapes
+            // or characters that reorder or hide text (bidi overrides,
+            // zero-width marks).
             let shown: String = shown
                 .chars()
                 .flat_map(|c| {
-                    let escaped: Vec<char> = if c.is_control() {
+                    let hidden = matches!(
+                        c,
+                        '\u{200B}'..='\u{200F}'
+                            | '\u{202A}'..='\u{202E}'
+                            | '\u{2060}'..='\u{2069}'
+                            | '\u{FEFF}'
+                    );
+                    let escaped: Vec<char> = if c.is_control() || hidden {
                         c.escape_default().collect()
                     } else {
                         vec![c]
@@ -1687,6 +1696,19 @@ mod tests {
             "raw control characters reach the terminal: {line:?}"
         );
         assert!(line.contains("/private/tmp/evil"), "{line}");
+    }
+
+    #[test]
+    fn growth_lines_escape_bidi_overrides_and_invisible_characters() {
+        let top = vec![velocity::Grower {
+            path: PathBuf::from("/private/tmp/gpj.\u{202E}exe\u{200B}\u{2066}\u{FEFF}"),
+            bytes_now: 1 << 30,
+            bytes_per_day: (1u64 << 30) as f64,
+        }];
+        let line = &growth_lines(Path::new("/Users/t"), &top)[0];
+        for hidden in ['\u{202E}', '\u{200B}', '\u{2066}', '\u{FEFF}'] {
+            assert!(!line.contains(hidden), "{hidden:?} printed raw: {line:?}");
+        }
     }
 
     #[test]

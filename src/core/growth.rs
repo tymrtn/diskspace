@@ -41,6 +41,9 @@ pub const TOP_GROWERS: usize = 3;
 pub struct WatchRoot {
     pub path: PathBuf,
     pub depth: usize,
+    /// Other users can write here, so new folders under it count against
+    /// `MAX_PENDING`; a flood there cannot crowd out changes in `$HOME`.
+    pub world_writable: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -64,14 +67,17 @@ impl GrowthConfig {
                 WatchRoot {
                     path: home.join("Library"),
                     depth: 2,
+                    world_writable: false,
                 },
                 WatchRoot {
                     path: home.to_path_buf(),
                     depth: 2,
+                    world_writable: false,
                 },
                 WatchRoot {
                     path: PathBuf::from("/private/tmp"),
                     depth: 1,
+                    world_writable: true,
                 },
             ],
             home: home.to_path_buf(),
@@ -183,9 +189,9 @@ pub fn folder_for(
     Some(folder)
 }
 
-/// Most folders queued for re-measure at once. Beyond it only folders that
-/// already have history are queued, so a flood of new loose files (anyone can
-/// write to /private/tmp) cannot grow the state without bound.
+/// Most folders queued for re-measure at once. Beyond it, new folders under a
+/// world-writable root are dropped (folders with history still queue), so a
+/// flood of loose files in /private/tmp cannot grow the state without bound.
 const MAX_PENDING: usize = MAX_TRACKED_FOLDERS;
 
 fn queue_change(
@@ -196,7 +202,10 @@ fn queue_change(
     change: Change,
 ) {
     let mut queue = |folder: PathBuf| {
-        if pending.len() < MAX_PENDING || samples.contains_key(&folder) {
+        let untrusted = roots
+            .iter()
+            .any(|r| r.world_writable && folder.starts_with(&r.path));
+        if !untrusted || pending.len() < MAX_PENDING || samples.contains_key(&folder) {
             pending.insert(folder);
         }
     };
@@ -537,6 +546,30 @@ mod tests {
     }
 
     #[test]
+    fn a_tmp_flood_cannot_block_new_home_folders() {
+        let cfg = GrowthConfig::for_home(Path::new("/Users/t"));
+        let none = BTreeMap::new();
+        let mut pending = BTreeSet::new();
+        let mut change = |path: PathBuf| {
+            queue_change(
+                &cfg.roots,
+                &BTreeSet::new(),
+                &none,
+                &mut pending,
+                Change::Path {
+                    path,
+                    is_dir: false,
+                },
+            )
+        };
+        for i in 0..MAX_PENDING + 100 {
+            change(PathBuf::from(format!("/private/tmp/f{i}")));
+        }
+        change(PathBuf::from("/Users/t/.hermes/sessions/new.db"));
+        assert!(pending.contains(Path::new("/Users/t/.hermes/sessions")));
+    }
+
+    #[test]
     fn splits_for_deleted_paths_are_pruned() {
         let root = temp_root("splits");
         let kept = root.join("kept");
@@ -643,6 +676,7 @@ mod tests {
             roots: vec![WatchRoot {
                 path: root.clone(),
                 depth: 1,
+                world_writable: false,
             }],
             home: root.clone(),
             excludes: vec![],
@@ -683,6 +717,7 @@ mod tests {
             roots: vec![WatchRoot {
                 path: watched.clone(),
                 depth: 1,
+                world_writable: false,
             }],
             home: root.clone(),
             excludes: vec![],
