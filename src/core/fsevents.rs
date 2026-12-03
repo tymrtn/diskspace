@@ -389,7 +389,10 @@ mod tests {
         let seen = replay_until(&root, std::slice::from_ref(&excluded), since, |s| {
             touched(s, &kept)
         });
-        assert!(touched(&seen, &kept), "write under kept/ not reported: {seen:?}");
+        assert!(
+            touched(&seen, &kept),
+            "write under kept/ not reported: {seen:?}"
+        );
         assert!(
             !touched(&seen, &excluded),
             "excluded subtree leaked into the feed: {seen:?}"
@@ -418,7 +421,10 @@ mod tests {
         )
         .unwrap();
         assert!(!replay.complete);
-        assert!(replay.resume_from > since, "a timeout must not pin the cursor");
+        assert!(
+            replay.resume_from > since,
+            "a timeout must not pin the cursor"
+        );
         assert!(seen.contains(&Change::RescanAll), "{seen:?}");
         fs::remove_dir_all(&root).ok();
     }

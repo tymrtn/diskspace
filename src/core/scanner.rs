@@ -1017,6 +1017,7 @@ fn tick_in_with_budget_mode(
 
 /// Daily true-up: run the full `scan()`, emit `Source::Full` for every matched
 /// entry, rebuild the registry + dir-mtime cache, reset `last_full_walk`.
+#[allow(clippy::too_many_arguments)]
 fn full_true_up(
     base: &Path,
     root: &Path,
@@ -1446,7 +1447,7 @@ fn rebuild_registry(entries: &[ScannedEntry], now: DateTime<Utc>) -> Vec<Registr
         .filter(|e| e.dev.is_some() && e.ino.is_some())
         .collect();
     // Largest first.
-    candidates.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+    candidates.sort_by_key(|c| std::cmp::Reverse(c.size_bytes));
 
     let mut out: Vec<RegistryEntry> = Vec::new();
     for (i, e) in candidates.iter().enumerate() {
@@ -3015,7 +3016,11 @@ mod tests {
         let budget = ScanBudget::for_work(2);
         measure_path_bounded(&file, &root, &budget, 1_000).unwrap();
         measure_path_bounded(&root.join("gone"), &root, &budget, 1_000).unwrap();
-        assert_eq!(budget.remaining_work(), 0, "a flood of loose files must hit the cap");
+        assert_eq!(
+            budget.remaining_work(),
+            0,
+            "a flood of loose files must hit the cap"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -3033,7 +3038,10 @@ mod tests {
             PathSize::TooLarge
         );
         assert!(!budget.is_exhausted());
-        assert!(budget.remaining_work() > 990, "cap must stop the walk early");
+        assert!(
+            budget.remaining_work() > 990,
+            "cap must stop the walk early"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 }

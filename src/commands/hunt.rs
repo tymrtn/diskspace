@@ -281,14 +281,14 @@ fn collect_landings(
         .filter(|(p, _)| depth_from(p, home) == Some(1))
         .map(|(p, s)| (p.clone(), *s))
         .collect();
-    seeds.sort_by(|a, b| b.1.unruled_bytes.cmp(&a.1.unruled_bytes));
+    seeds.sort_by_key(|s| std::cmp::Reverse(s.1.unruled_bytes));
 
     let mut chosen: Vec<HuntCandidate> = Vec::new();
     for (seed_path, seed_stat) in seeds {
         drill_dir(universe, &seed_path, seed_stat, home, min_size, &mut chosen);
     }
 
-    chosen.sort_by(|a, b| b.unruled_bytes.cmp(&a.unruled_bytes));
+    chosen.sort_by_key(|c| std::cmp::Reverse(c.unruled_bytes));
     chosen.truncate(top);
     chosen
 }
@@ -326,7 +326,7 @@ fn drill_dir(
         .into_iter()
         .filter(|(_, s)| s.unruled_bytes >= min_size)
         .collect();
-    big_children.sort_by(|a, b| b.1.unruled_bytes.cmp(&a.1.unruled_bytes));
+    big_children.sort_by_key(|c| std::cmp::Reverse(c.1.unruled_bytes));
 
     if big_children.is_empty() {
         // No child concentrates enough unruled mass: this dir is the finest

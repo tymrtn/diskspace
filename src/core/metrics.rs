@@ -488,10 +488,9 @@ fn top_growers_in(
 
     // Per identity: (first_ts, first_bytes, last_ts, last_bytes, last_path).
     // File order is append order, but sort by ts to be safe against merged logs.
-    let mut per_key: std::collections::HashMap<
-        crate::core::series::ObsKey,
-        (DateTime<Utc>, u64, DateTime<Utc>, u64, PathBuf),
-    > = std::collections::HashMap::new();
+    type FirstLast = (DateTime<Utc>, u64, DateTime<Utc>, u64, PathBuf);
+    let mut per_key: std::collections::HashMap<crate::core::series::ObsKey, FirstLast> =
+        std::collections::HashMap::new();
     for o in series.iter().filter(|o| o.ts >= cutoff) {
         per_key
             .entry(o.key.clone())
@@ -524,7 +523,7 @@ fn top_growers_in(
             }
         })
         .collect();
-    growers.sort_by(|a, b| b.delta_bytes.cmp(&a.delta_bytes));
+    growers.sort_by_key(|g| std::cmp::Reverse(g.delta_bytes));
     growers.truncate(limit);
     Ok(growers)
 }
@@ -1202,7 +1201,7 @@ mod tests {
         // 30 days ago: a crisis + recovery that would wreck a full-history fit
         // (free crashed to ~0 then jumped back up).
         append_df_sample_in(base.path(), &df(now - Duration::days(30), 500 * gb, total)).unwrap();
-        append_df_sample_in(base.path(), &df(now - Duration::days(29), 1 * gb, total)).unwrap();
+        append_df_sample_in(base.path(), &df(now - Duration::days(29), gb, total)).unwrap();
         append_df_sample_in(base.path(), &df(now - Duration::days(28), 400 * gb, total)).unwrap();
 
         // Last 6 days: a clean, steady slide of 10 GB/day: 160 → 100 GB free.

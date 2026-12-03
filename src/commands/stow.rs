@@ -484,7 +484,7 @@ fn stow_advisor(ctx: &Context) -> Result<()> {
             bytes: r.unruled_bytes,
         });
     }
-    advisor.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+    advisor.sort_by_key(|r| std::cmp::Reverse(r.bytes));
     let total: u64 = advisor.iter().map(|r| r.bytes).sum();
     let _ = &prof; // profile reserved for future per-provider policy; not branched on yet.
 

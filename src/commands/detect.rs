@@ -293,11 +293,7 @@ fn build_candidates(
                 confidence *= RECENCY_DECAY;
             }
 
-            let id = format!(
-                "{}-{}",
-                rule.id,
-                &format!("{:x}", md5_short(&entry.path.to_string_lossy()))
-            );
+            let id = format!("{}-{:x}", rule.id, md5_short(&entry.path.to_string_lossy()));
 
             let mut candidate = Candidate {
                 id,

@@ -138,11 +138,11 @@ struct WatchState {
 /// Fixes the "silent slide" bug. Rules, given the current `level`, the `prior`
 /// state, the current `pct_free`, and `now`:
 ///   * `Ok`     — notify once, only as a recovery ping when the prior level was
-///                worse (Soft/Urgent). Never re-nag while healthy.
+///     worse (Soft/Urgent). Never re-nag while healthy.
 ///   * `Soft`   — notify on entry, then re-nag every `SOFT_RENOTIFY_SECS`.
 ///   * `Urgent` — notify on entry, then re-nag every `URGENT_RENOTIFY_SECS` OR
-///                immediately if free space dropped ≥ `RENOTIFY_PCT_DROP` points
-///                since the last notification.
+///     immediately if free space dropped ≥ `RENOTIFY_PCT_DROP` points since the
+///     last notification.
 ///
 /// Kept as a free function of `(&WatchState, Level, f32, now)` so it is unit
 /// testable without touching disk or the clock.

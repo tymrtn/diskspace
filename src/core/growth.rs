@@ -236,7 +236,10 @@ fn queue_change(
 /// is never replaced, but a size below it starts a new baseline: growth counts
 /// from the lowest point, so a folder regrowing after a cleanup shows up.
 pub fn record_sample(samples: &mut Vec<Sample>, sample: Sample) {
-    if samples.first().is_some_and(|base| sample.bytes < base.bytes) {
+    if samples
+        .first()
+        .is_some_and(|base| sample.bytes < base.bytes)
+    {
         samples.clear();
     }
     let n = samples.len();
@@ -370,7 +373,10 @@ pub fn tick(cfg: &GrowthConfig, budget: &ScanBudget, now: i64) -> Result<GrowthO
         Err(e) => {
             // Keep the evidence and let the next tick start fresh, rather than
             // failing on the same file forever.
-            let _ = fs::rename(&cfg.state_file, cfg.state_file.with_extension("json.corrupt"));
+            let _ = fs::rename(
+                &cfg.state_file,
+                cfg.state_file.with_extension("json.corrupt"),
+            );
             return Err(e.context("moved aside; the next tick starts fresh"));
         }
     };
@@ -478,7 +484,10 @@ mod tests {
         let state_file = root.join("growth.json");
         assert!(load_state(&state_file).unwrap().last_event_id.is_none());
         fs::write(&state_file, b"{not json").unwrap();
-        assert!(load_state(&state_file).is_err(), "corruption must not reset silently");
+        assert!(
+            load_state(&state_file).is_err(),
+            "corruption must not reset silently"
+        );
         fs::remove_dir_all(&root).ok();
     }
 
@@ -625,7 +634,12 @@ mod tests {
             Some(PathBuf::from("/Users/t/Dropbox/Code/diskspace"))
         );
         assert_eq!(
-            folder_for(&cfg.roots, &splits, Path::new("/Users/t/Dropbox/Code"), true),
+            folder_for(
+                &cfg.roots,
+                &splits,
+                Path::new("/Users/t/Dropbox/Code"),
+                true
+            ),
             None
         );
     }
@@ -638,7 +652,11 @@ mod tests {
         }
         assert_eq!(v.first(), Some(&s(0, 0)), "baseline kept");
         assert_eq!(v.last(), Some(&s(180 * 60, 180)), "newest is current");
-        assert!(v.len() <= 5, "three hours of 5-minute ticks kept {} samples", v.len());
+        assert!(
+            v.len() <= 5,
+            "three hours of 5-minute ticks kept {} samples",
+            v.len()
+        );
     }
 
     #[test]
