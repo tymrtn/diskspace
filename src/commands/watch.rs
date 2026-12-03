@@ -29,6 +29,7 @@ use crate::core::bundle;
 use crate::core::metrics::{self, DfSample};
 use crate::core::rules;
 use crate::core::scanner;
+use crate::core::velocity;
 use crate::output::Context;
 use crate::profile;
 
@@ -600,6 +601,8 @@ fn run_with_scan_budget(ctx: &Context, scan_budget: &scanner::ScanBudget) -> Res
         Some(now)
     };
 
+    let growth = growth_tick(&home, scan_budget, now);
+
     let new_state = WatchState {
         last_level: Some(level),
         last_ts: Some(now),
@@ -634,6 +637,7 @@ fn run_with_scan_budget(ctx: &Context, scan_budget: &scanner::ScanBudget) -> Res
                 "autoreclaim": autoreclaim,
                 "trend": trend,
                 "trend_notified": should_trend_notify,
+                "growth": growth,
             }))?
         );
     } else if !ctx.quiet {
@@ -673,6 +677,11 @@ fn run_with_scan_budget(ctx: &Context, scan_budget: &scanner::ScanBudget) -> Res
                 );
             }
         }
+        if let Some(g) = &growth {
+            for line in growth_lines(&home, &g.top) {
+                println!("  {}", ctx.style(&line, &dim));
+            }
+        }
         if let Some(ar) = &autoreclaim {
             println!(
                 "  {}",
@@ -688,6 +697,53 @@ fn run_with_scan_budget(ctx: &Context, scan_budget: &scanner::ScanBudget) -> Res
         }
     }
     Ok(())
+}
+
+/// One line per top grower for the human watch output, `~`-relative.
+fn growth_lines(home: &Path, top: &[velocity::Grower]) -> Vec<String> {
+    top.iter()
+        .map(|g| {
+            let shown = match g.path.strip_prefix(home) {
+                Ok(rel) => format!("~/{}", rel.display()),
+                Err(_) => g.path.display().to_string(),
+            };
+            format!(
+                "growing: {} +{}/day (now {})",
+                shown,
+                crate::output::format_bytes(g.bytes_per_day as u64),
+                crate::output::format_bytes(g.bytes_now)
+            )
+        })
+        .collect()
+}
+
+/// Re-measure the folders FSEvents says changed since the last tick and rank
+/// the fastest growers. Advisory only, like the recorder: it shares the scan
+/// budget, never actuates, and a failure only costs this tick's growth report.
+#[cfg(target_os = "macos")]
+fn growth_tick(
+    home: &Path,
+    scan_budget: &scanner::ScanBudget,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<velocity::GrowthOutcome> {
+    use crate::core::growth;
+    growth::tick(
+        &growth::GrowthConfig::for_home(home),
+        scan_budget,
+        now.timestamp(),
+    )
+    .map_err(|e| eprintln!("(watch: growth feed skipped: {:#})", e))
+    .ok()
+}
+
+/// FSEvents is macOS-only; elsewhere the watch reports no growth feed.
+#[cfg(not(target_os = "macos"))]
+fn growth_tick(
+    _home: &Path,
+    _scan_budget: &scanner::ScanBudget,
+    _now: chrono::DateTime<chrono::Utc>,
+) -> Option<velocity::GrowthOutcome> {
+    None
 }
 
 /// Read the standing `watch_autoreclaim` opt-in from the profile. Best-effort: a
@@ -1597,5 +1653,31 @@ mod tests {
             !obs.is_empty(),
             "series observations round-trip via the store"
         );
+    }
+
+    #[test]
+    fn growth_lines_name_each_folder_with_its_daily_rate() {
+        let home = Path::new("/Users/t");
+        let top = vec![
+            velocity::Grower {
+                path: PathBuf::from("/Users/t/.cache/uv"),
+                bytes_now: 8 << 30,
+                bytes_per_day: (2u64 << 30) as f64,
+            },
+            velocity::Grower {
+                path: PathBuf::from("/private/tmp/big.dmg"),
+                bytes_now: 1 << 30,
+                bytes_per_day: (512u64 << 20) as f64,
+            },
+        ];
+        let lines = growth_lines(home, &top);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("~/.cache/uv"), "{}", lines[0]);
+        assert!(
+            lines[0].contains(&format!("+{}/day", crate::output::format_bytes(2 << 30))),
+            "{}",
+            lines[0]
+        );
+        assert!(lines[1].contains("/private/tmp/big.dmg"), "{}", lines[1]);
     }
 }

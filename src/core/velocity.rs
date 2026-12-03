@@ -6,6 +6,7 @@
 //! so the fastest growers can be reported before the disk goes critical.
 //! It has no I/O, so it can be tested without a live event stream.
 
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
@@ -35,19 +36,8 @@ pub fn folder_for_change(root: &Path, changed: &Path, depth: usize) -> Option<Pa
     Some(out)
 }
 
-/// Collapse many changed paths into the distinct folders to re-measure.
-pub fn folders_to_remeasure(root: &Path, changed: &[PathBuf], depth: usize) -> Vec<PathBuf> {
-    let mut set: BTreeMap<PathBuf, ()> = BTreeMap::new();
-    for c in changed {
-        if let Some(f) = folder_for_change(root, c, depth) {
-            set.insert(f, ());
-        }
-    }
-    set.into_keys().collect()
-}
-
 /// One size measurement of one folder at one moment (unix seconds).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Sample {
     pub at_unix: i64,
     pub bytes: u64,
@@ -71,11 +61,24 @@ pub fn bytes_per_day(samples: &[Sample]) -> Option<f64> {
 }
 
 /// A folder ranked by how fast it is growing.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Grower {
     pub path: PathBuf,
     pub bytes_now: u64,
     pub bytes_per_day: f64,
+}
+
+/// What one watch growth tick did. Plain data, so the watch can report it on
+/// every platform even though only macOS has the FSEvents feed behind it.
+#[derive(Debug, Default, Serialize)]
+pub struct GrowthOutcome {
+    /// First tick: the cursor was just set, so there is nothing to compare yet.
+    pub started: bool,
+    /// Folders re-measured this tick.
+    pub measured: Vec<PathBuf>,
+    /// Folders still waiting for budget.
+    pub pending: usize,
+    pub top: Vec<Grower>,
 }
 
 /// Rank folders by growth rate, fastest first, keeping only those that grew.
@@ -128,18 +131,6 @@ mod tests {
             Some(PathBuf::from("/Users/t/.npm"))
         );
         assert_eq!(folder_for_change(root, root, 2), None);
-    }
-
-    #[test]
-    fn many_changes_collapse_to_distinct_folders() {
-        let root = Path::new("/Users/t");
-        let changed = vec![
-            PathBuf::from("/Users/t/.cache/uv/a"),
-            PathBuf::from("/Users/t/.cache/uv/b"),
-            PathBuf::from("/Users/t/.cache/pip/c"),
-        ];
-        let folders = folders_to_remeasure(root, &changed, 2);
-        assert_eq!(folders.len(), 2);
     }
 
     #[test]

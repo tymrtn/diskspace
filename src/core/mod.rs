@@ -3,13 +3,10 @@ pub mod bundle;
 pub mod candidate;
 pub mod classify;
 pub mod cloud;
-// API lands before its callers; the watch growth tick wires it in.
-#[allow(dead_code)]
 #[cfg(target_os = "macos")]
 pub mod fsevents;
 pub mod fsutil;
 pub mod grant;
-#[allow(dead_code)]
 #[cfg(target_os = "macos")]
 pub mod growth;
 pub mod history;
@@ -19,8 +16,8 @@ pub mod rules;
 pub mod safety;
 pub mod scanner;
 pub mod series;
-// API lands before its callers; the watch growth tick wires it in.
-#[allow(dead_code)]
+// The growth arithmetic is fed by FSEvents, which only macOS has.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub mod velocity;
 
 /// Crate-wide, test-only `$HOME` serialization lock.

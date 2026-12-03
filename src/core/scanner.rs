@@ -1516,11 +1516,78 @@ fn build_dir_mtimes(
     Ok(out)
 }
 
-fn appdata_excludes(root: &Path) -> [PathBuf; 2] {
+pub(crate) fn appdata_excludes(root: &Path) -> [PathBuf; 2] {
     [
         root.join("Library").join("Containers"),
         root.join("Library").join("Group Containers"),
     ]
+}
+
+/// Size of one watched folder (or file) for the growth tracker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub enum PathSize {
+    Missing,
+    Bytes(u64),
+    /// Walking it would visit more than the caller's entry cap.
+    TooLarge,
+}
+
+/// Measure `path` the way the churn walk does (on-disk bytes, no symlinks, no
+/// other volumes, app containers under `home` pruned), visiting at most
+/// `max_entries` entries. Fails only when the shared `budget` runs out.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn measure_path_bounded(
+    path: &Path,
+    home: &Path,
+    budget: &ScanBudget,
+    max_entries: u64,
+) -> Result<PathSize> {
+    let md = match std::fs::symlink_metadata(path) {
+        Ok(md) => md,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(PathSize::Missing),
+        Err(e) => return Err(e.into()),
+    };
+    if md.file_type().is_symlink() {
+        return Ok(PathSize::Bytes(0));
+    }
+    if !md.is_dir() {
+        return Ok(PathSize::Bytes(file_on_disk_bytes(&md)));
+    }
+
+    let excludes = appdata_excludes(home);
+    let root_dev = dev_of_metadata(&md);
+    let mut bytes = 0u64;
+    let mut visited = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for child in read.flatten() {
+            budget.checkpoint()?;
+            visited += 1;
+            if visited > max_entries {
+                return Ok(PathSize::TooLarge);
+            }
+            let child_path = child.path();
+            if excludes.contains(&child_path) {
+                continue;
+            }
+            let Ok(md) = std::fs::symlink_metadata(&child_path) else {
+                continue;
+            };
+            let ft = md.file_type();
+            if ft.is_dir() {
+                if same_device(root_dev, dev_of_metadata(&md)) {
+                    stack.push(child_path);
+                }
+            } else if ft.is_file() {
+                bytes += file_on_disk_bytes(&md);
+            }
+        }
+    }
+    Ok(PathSize::Bytes(bytes))
 }
 
 fn same_device(root_dev: Option<u64>, child_dev: Option<u64>) -> bool {
@@ -2900,5 +2967,58 @@ mod tests {
             .expect("Tier B re-stat caught the registered file");
         assert_eq!(restat.bytes, bytes1, "Restat reports the grown size");
         assert!(!out.widened_to_full, "no full walk within 24h");
+    }
+
+    fn measure_root(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "diskspace-measure-{}-{}-{}",
+            tag,
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn measure_sums_nested_files_and_reports_missing_paths() {
+        let root = measure_root("sum");
+        let folder = root.join("folder");
+        std::fs::create_dir_all(folder.join("deep")).unwrap();
+        std::fs::write(folder.join("a.bin"), vec![1u8; 10_000]).unwrap();
+        std::fs::write(folder.join("deep").join("b.bin"), vec![1u8; 20_000]).unwrap();
+        let expected: u64 = ["a.bin", "deep/b.bin"]
+            .iter()
+            .map(|f| file_on_disk_bytes(&std::fs::metadata(folder.join(f)).unwrap()))
+            .sum();
+        let budget = ScanBudget::for_work(1_000);
+
+        assert_eq!(
+            measure_path_bounded(&folder, &root, &budget, 1_000).unwrap(),
+            PathSize::Bytes(expected)
+        );
+        assert_eq!(
+            measure_path_bounded(&root.join("gone"), &root, &budget, 1_000).unwrap(),
+            PathSize::Missing
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn measure_stops_at_the_entry_cap_without_spending_the_shared_budget() {
+        let root = measure_root("cap");
+        let folder = root.join("many");
+        std::fs::create_dir_all(&folder).unwrap();
+        for i in 0..20 {
+            std::fs::write(folder.join(format!("{i}.bin")), b"x").unwrap();
+        }
+        let budget = ScanBudget::for_work(1_000);
+        assert_eq!(
+            measure_path_bounded(&folder, &root, &budget, 5).unwrap(),
+            PathSize::TooLarge
+        );
+        assert!(!budget.is_exhausted());
+        assert!(budget.remaining_work() > 990, "cap must stop the walk early");
+        std::fs::remove_dir_all(&root).ok();
     }
 }
