@@ -30,8 +30,10 @@ pub enum Change {
 /// Outcome of one history replay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Replay {
-    /// Event id to pass as `since` next time. Never moves backwards, and stays at
-    /// `since` when history did not finish, so an incomplete replay is retried.
+    /// Event id to pass as `since` next time. Never moves backwards. When
+    /// history did not finish it jumps to the journal head read at the start,
+    /// so one oversized backlog cannot stall every later replay; the sink got a
+    /// [`Change::RescanAll`] to cover what was skipped.
     pub resume_from: u64,
     /// fseventsd reported the end of history before the timeout.
     pub complete: bool,
@@ -196,6 +198,15 @@ pub fn replay_since(
     timeout: Duration,
     sink: &mut dyn FnMut(Change),
 ) -> Result<Replay> {
+    let head = current_event_id();
+    if since > head {
+        // A cursor from another machine or a reset journal: nothing to replay.
+        sink(Change::RescanAll);
+        return Ok(Replay {
+            resume_from: head,
+            complete: false,
+        });
+    }
     let watch = CfPathArray::new(roots)?;
     let exclude = CfPathArray::new(excludes)?;
     let mut collector = Collector {
@@ -262,16 +273,19 @@ pub fn replay_since(
         }
     }
     // SAFETY: the stream is released, so nothing else touches the collector.
-    let collector = unsafe { &*collector };
+    let collector = unsafe { &mut *collector };
     if collector.panicked {
         bail!("FSEvents: change handler panicked");
     }
     let complete = collector.history_done;
+    if !complete {
+        (collector.sink)(Change::RescanAll);
+    }
     Ok(Replay {
         resume_from: if complete {
             collector.last_history_id
         } else {
-            since
+            head
         },
         complete,
     })
@@ -380,6 +394,49 @@ mod tests {
             !touched(&seen, &excluded),
             "excluded subtree leaked into the feed: {seen:?}"
         );
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn timed_out_replay_jumps_to_the_journal_head_and_asks_for_a_rescan() {
+        let root = temp_root("timeout");
+        let since = current_event_id();
+        fs::write(root.join("x.bin"), b"x").unwrap();
+        for _ in 0..50 {
+            if current_event_id() > since {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let mut seen = Vec::new();
+        let replay = replay_since(
+            std::slice::from_ref(&root),
+            &[],
+            since,
+            Duration::ZERO,
+            &mut |c| seen.push(c),
+        )
+        .unwrap();
+        assert!(!replay.complete);
+        assert!(replay.resume_from > since, "a timeout must not pin the cursor");
+        assert!(seen.contains(&Change::RescanAll), "{seen:?}");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn cursor_ahead_of_the_journal_resets_to_the_head_and_asks_for_a_rescan() {
+        let root = temp_root("foreign");
+        let mut seen = Vec::new();
+        let replay = replay_since(
+            std::slice::from_ref(&root),
+            &[],
+            u64::MAX - 1,
+            Duration::from_secs(1),
+            &mut |c| seen.push(c),
+        )
+        .unwrap();
+        assert!(replay.resume_from <= current_event_id());
+        assert!(seen.contains(&Change::RescanAll), "{seen:?}");
         fs::remove_dir_all(&root).ok();
     }
 

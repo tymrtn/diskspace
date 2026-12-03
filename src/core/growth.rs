@@ -6,7 +6,7 @@
 //! and keeps a few size samples per folder so the fastest growers can be named
 //! in bytes per day, hidden folders included.
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -113,12 +113,15 @@ pub struct GrowthState {
     pub samples: BTreeMap<PathBuf, Vec<Sample>>,
 }
 
-/// Load the state, treating a missing or unreadable file as a fresh start.
-pub fn load_state(path: &Path) -> GrowthState {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+/// Load the state. A missing file is a fresh start; an unreadable or corrupt
+/// one is an error, so it is never reset silently.
+pub fn load_state(path: &Path) -> Result<GrowthState> {
+    match fs::read_to_string(path) {
+        Ok(s) => serde_json::from_str(&s)
+            .with_context(|| format!("corrupt growth state {}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(GrowthState::default()),
+        Err(e) => Err(e).with_context(|| format!("reading growth state {}", path.display())),
+    }
 }
 
 /// Atomically persist the state (temp file + rename), so a killed tick never
@@ -135,21 +138,21 @@ pub fn save_state(path: &Path, state: &GrowthState) -> Result<()> {
 
 /// Feed every change since `cursor` to `sink` and advance the cursor. With no
 /// cursor yet, record the current journal position and report nothing, because
-/// there is no earlier point to compare against. An incomplete replay leaves the
-/// cursor alone so the next tick retries it.
+/// there is no earlier point to compare against. Returns whether the replay
+/// finished (see [`fsevents::Replay`]).
 pub fn poll_changes(
     cursor: &mut Option<u64>,
     roots: &[PathBuf],
     excludes: &[PathBuf],
     sink: &mut dyn FnMut(Change),
-) -> Result<()> {
+) -> Result<bool> {
     let Some(since) = *cursor else {
         *cursor = Some(fsevents::current_event_id());
-        return Ok(());
+        return Ok(true);
     };
     let replay = fsevents::replay_since(roots, excludes, since, REPLAY_TIMEOUT, sink)?;
     *cursor = Some(replay.resume_from);
-    Ok(())
+    Ok(replay.complete)
 }
 
 /// The watched folder a changed path belongs to, or `None` when the change has
@@ -180,10 +183,53 @@ pub fn folder_for(
     Some(folder)
 }
 
+/// Most folders queued for re-measure at once. Beyond it only folders that
+/// already have history are queued, so a flood of new loose files (anyone can
+/// write to /private/tmp) cannot grow the state without bound.
+const MAX_PENDING: usize = MAX_TRACKED_FOLDERS;
+
+fn queue_change(
+    roots: &[WatchRoot],
+    splits: &BTreeSet<PathBuf>,
+    samples: &BTreeMap<PathBuf, Vec<Sample>>,
+    pending: &mut BTreeSet<PathBuf>,
+    change: Change,
+) {
+    let mut queue = |folder: PathBuf| {
+        if pending.len() < MAX_PENDING || samples.contains_key(&folder) {
+            pending.insert(folder);
+        }
+    };
+    match change {
+        Change::Path { path, is_dir } => {
+            if let Some(folder) = folder_for(roots, splits, &path, is_dir) {
+                queue(folder);
+            }
+        }
+        Change::RescanUnder(under) => {
+            for known in samples.keys().filter(|k| k.starts_with(&under)) {
+                queue(known.clone());
+            }
+            if let Some(folder) = folder_for(roots, splits, &under, true) {
+                queue(folder);
+            }
+        }
+        Change::RescanAll => {
+            for known in samples.keys() {
+                queue(known.clone());
+            }
+        }
+    }
+}
+
 /// Append a sample, replacing the newest instead when it sits within
 /// `SAMPLE_SPACING_SECS` of the one before it. The oldest sample (the baseline)
-/// is never replaced.
+/// is never replaced, but a size below it starts a new baseline: growth counts
+/// from the lowest point, so a folder regrowing after a cleanup shows up.
 pub fn record_sample(samples: &mut Vec<Sample>, sample: Sample) {
+    if samples.first().is_some_and(|base| sample.bytes < base.bytes) {
+        samples.clear();
+    }
     let n = samples.len();
     if n >= 2 && sample.at_unix - samples[n - 2].at_unix < SAMPLE_SPACING_SECS {
         samples[n - 1] = sample;
@@ -199,11 +245,8 @@ pub fn rank(samples: &BTreeMap<PathBuf, Vec<Sample>>, now: i64, limit: usize) ->
     let to_now: BTreeMap<PathBuf, Vec<Sample>> = samples
         .iter()
         .filter_map(|(path, v)| {
-            let oldest = v.first()?;
+            rate_to_now(v, now)?;
             let newest = v.last()?;
-            if now - oldest.at_unix < MIN_RATE_SPAN_SECS {
-                return None;
-            }
             let mut v = v.clone();
             v.push(Sample {
                 at_unix: now,
@@ -219,23 +262,48 @@ pub fn rank(samples: &BTreeMap<PathBuf, Vec<Sample>>, now: i64, limit: usize) ->
         .collect()
 }
 
-/// Drop samples older than the window, then the least recently changed folders
-/// beyond the tracking cap.
+/// Bytes per day from a folder's oldest sample to `now`, or `None` when that
+/// span is too short to call a rate.
+fn rate_to_now(samples: &[Sample], now: i64) -> Option<f64> {
+    let oldest = samples.first()?;
+    let newest = samples.last()?;
+    if now - oldest.at_unix < MIN_RATE_SPAN_SECS {
+        return None;
+    }
+    velocity::bytes_per_day(&[
+        *oldest,
+        Sample {
+            at_unix: now,
+            bytes: newest.bytes,
+        },
+    ])
+}
+
+/// Drop samples older than the window and splits whose folder is gone, then
+/// evict beyond the tracking cap, slowest first (no rate counts as slowest), so
+/// a flood of new folders cannot push out a real grower.
 fn prune(state: &mut GrowthState, now: i64) {
     let cutoff = now - WINDOW_SECS;
     for v in state.samples.values_mut() {
         v.retain(|s| s.at_unix >= cutoff);
     }
     state.samples.retain(|_, v| !v.is_empty());
+    state.splits.retain(|p| p.symlink_metadata().is_ok());
     let excess = state.samples.len().saturating_sub(MAX_TRACKED_FOLDERS);
     if excess > 0 {
-        let mut by_last_change: Vec<(i64, PathBuf)> = state
+        let mut slowest_first: Vec<(f64, i64, PathBuf)> = state
             .samples
             .iter()
-            .map(|(p, v)| (v.last().map_or(i64::MIN, |s| s.at_unix), p.clone()))
+            .map(|(p, v)| {
+                (
+                    rate_to_now(v, now).unwrap_or(f64::NEG_INFINITY),
+                    v.last().map_or(i64::MIN, |s| s.at_unix),
+                    p.clone(),
+                )
+            })
             .collect();
-        by_last_change.sort();
-        for (_, p) in by_last_change.into_iter().take(excess) {
+        slowest_first.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        for (_, _, p) in slowest_first.into_iter().take(excess) {
             state.samples.remove(&p);
         }
     }
@@ -288,9 +356,17 @@ fn measure_pending(
 
 /// One watch tick: replay changes, re-measure the folders they touched, rank.
 pub fn tick(cfg: &GrowthConfig, budget: &ScanBudget, now: i64) -> Result<GrowthOutcome> {
-    let mut state = load_state(&cfg.state_file);
+    let mut state = match load_state(&cfg.state_file) {
+        Ok(state) => state,
+        Err(e) => {
+            // Keep the evidence and let the next tick start fresh, rather than
+            // failing on the same file forever.
+            let _ = fs::rename(&cfg.state_file, cfg.state_file.with_extension("json.corrupt"));
+            return Err(e.context("moved aside; the next tick starts fresh"));
+        }
+    };
     let started = state.last_event_id.is_none();
-    {
+    let replay_complete = {
         let GrowthState {
             last_event_id,
             pending,
@@ -301,18 +377,9 @@ pub fn tick(cfg: &GrowthConfig, budget: &ScanBudget, now: i64) -> Result<GrowthO
             last_event_id,
             &cfg.stream_roots(),
             &cfg.excludes,
-            &mut |change| match change {
-                Change::Path { path, is_dir } => {
-                    pending.extend(folder_for(&cfg.roots, splits, &path, is_dir));
-                }
-                Change::RescanUnder(under) => {
-                    pending.extend(samples.keys().filter(|k| k.starts_with(&under)).cloned());
-                    pending.extend(folder_for(&cfg.roots, splits, &under, true));
-                }
-                Change::RescanAll => pending.extend(samples.keys().cloned()),
-            },
-        )?;
-    }
+            &mut |change| queue_change(&cfg.roots, splits, samples, pending, change),
+        )?
+    };
     // Cursor and pending folders land together, so a tick killed while
     // measuring loses no changes.
     save_state(&cfg.state_file, &state)?;
@@ -323,6 +390,7 @@ pub fn tick(cfg: &GrowthConfig, budget: &ScanBudget, now: i64) -> Result<GrowthO
         started,
         measured,
         pending: state.pending.len(),
+        replay_complete,
         top: rank(&state.samples, now, TOP_GROWERS),
     })
 }
@@ -355,7 +423,7 @@ mod tests {
 
     /// Poll as a fresh process would: load the cursor from disk, replay, save.
     fn poll_like_a_new_tick(state_file: &Path, root: &Path) -> Vec<Change> {
-        let mut state = load_state(state_file);
+        let mut state = load_state(state_file).unwrap();
         let mut seen = Vec::new();
         poll_changes(
             &mut state.last_event_id,
@@ -376,7 +444,7 @@ mod tests {
         let state_file = root.join("growth.json");
 
         assert!(poll_like_a_new_tick(&state_file, &watched).is_empty());
-        assert!(load_state(&state_file).last_event_id.is_some());
+        assert!(load_state(&state_file).unwrap().last_event_id.is_some());
 
         let file = watched.join("new.bin");
         fs::write(&file, vec![0u8; 8192]).unwrap();
@@ -396,11 +464,89 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_state_file_starts_fresh() {
+    fn corrupt_state_file_is_an_error_and_a_missing_one_is_a_fresh_start() {
         let root = temp_root("garbage");
         let state_file = root.join("growth.json");
+        assert!(load_state(&state_file).unwrap().last_event_id.is_none());
         fs::write(&state_file, b"{not json").unwrap();
-        assert!(load_state(&state_file).last_event_id.is_none());
+        assert!(load_state(&state_file).is_err(), "corruption must not reset silently");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn regrowth_after_a_cleanup_is_reported() {
+        let gib = 1u64 << 30;
+        let mut v = Vec::new();
+        record_sample(&mut v, s(0, 10 * gib));
+        record_sample(&mut v, s(DAY, 0)); // cleaned
+        record_sample(&mut v, s(2 * DAY, gib)); // regrowing
+        let h: BTreeMap<_, _> = [(PathBuf::from("/c"), v)].into();
+        let top = rank(&h, 2 * DAY, 5);
+        assert_eq!(top.len(), 1, "regrowing folder hidden: {top:?}");
+        assert!((top[0].bytes_per_day - gib as f64).abs() < 1.0);
+    }
+
+    #[test]
+    fn a_flood_of_new_folders_cannot_evict_a_real_grower() {
+        let now = 10 * DAY;
+        let mut state = GrowthState::default();
+        state.samples.insert(
+            PathBuf::from("/grower"),
+            vec![s(now - DAY, 0), s(now - DAY / 2, 1 << 30)],
+        );
+        for i in 0..MAX_TRACKED_FOLDERS + 50 {
+            state
+                .samples
+                .insert(PathBuf::from(format!("/private/tmp/f{i}")), vec![s(now, 1)]);
+        }
+        prune(&mut state, now);
+        assert_eq!(state.samples.len(), MAX_TRACKED_FOLDERS);
+        assert!(state.samples.contains_key(Path::new("/grower")));
+    }
+
+    #[test]
+    fn pending_is_capped_but_tracked_folders_still_queue() {
+        let cfg = GrowthConfig::for_home(Path::new("/Users/t"));
+        let tracked = PathBuf::from("/Users/t/.cache/uv");
+        let samples: BTreeMap<_, _> = [(tracked.clone(), vec![s(0, 1)])].into();
+        let mut pending = BTreeSet::new();
+        for i in 0..MAX_PENDING + 100 {
+            queue_change(
+                &cfg.roots,
+                &BTreeSet::new(),
+                &samples,
+                &mut pending,
+                Change::Path {
+                    path: PathBuf::from(format!("/private/tmp/f{i}")),
+                    is_dir: false,
+                },
+            );
+        }
+        queue_change(
+            &cfg.roots,
+            &BTreeSet::new(),
+            &samples,
+            &mut pending,
+            Change::Path {
+                path: tracked.join("wheels/x.whl"),
+                is_dir: false,
+            },
+        );
+        assert!(pending.len() <= MAX_PENDING + 1, "{}", pending.len());
+        assert!(pending.contains(&tracked));
+    }
+
+    #[test]
+    fn splits_for_deleted_paths_are_pruned() {
+        let root = temp_root("splits");
+        let kept = root.join("kept");
+        fs::create_dir_all(&kept).unwrap();
+        let mut state = GrowthState {
+            splits: [kept.clone(), root.join("gone")].into(),
+            ..Default::default()
+        };
+        prune(&mut state, 0);
+        assert_eq!(state.splits, [kept].into());
         fs::remove_dir_all(&root).ok();
     }
 
@@ -573,7 +719,7 @@ mod tests {
         fs::write(a.join("2.bin"), vec![0u8; 8192]).unwrap();
         let out = tick_until(&|o| !o.measured.is_empty());
         assert_eq!(out.measured, vec![a.clone()], "only a/ changed");
-        let state = load_state(&cfg.state_file);
+        let state = load_state(&cfg.state_file).unwrap();
         assert!(state.samples.contains_key(&b), "b keeps its earlier sample");
         fs::remove_dir_all(&root).ok();
     }

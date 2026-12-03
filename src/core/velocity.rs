@@ -78,6 +78,9 @@ pub struct GrowthOutcome {
     pub measured: Vec<PathBuf>,
     /// Folders still waiting for budget.
     pub pending: usize,
+    /// The journal replay finished; when false, changes may have been skipped
+    /// and only already-tracked folders were re-measured.
+    pub replay_complete: bool,
     pub top: Vec<Grower>,
 }
 

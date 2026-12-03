@@ -707,6 +707,18 @@ fn growth_lines(home: &Path, top: &[velocity::Grower]) -> Vec<String> {
                 Ok(rel) => format!("~/{}", rel.display()),
                 Err(_) => g.path.display().to_string(),
             };
+            // Anyone can name a file in /private/tmp; never print raw escapes.
+            let shown: String = shown
+                .chars()
+                .flat_map(|c| {
+                    let escaped: Vec<char> = if c.is_control() {
+                        c.escape_default().collect()
+                    } else {
+                        vec![c]
+                    };
+                    escaped
+                })
+                .collect();
             format!(
                 "growing: {} +{}/day (now {})",
                 shown,
@@ -734,6 +746,13 @@ fn growth_tick(
     )
     .map_err(|e| eprintln!("(watch: growth feed skipped: {:#})", e))
     .ok()
+    .inspect(|outcome| {
+        if !outcome.replay_complete {
+            eprintln!(
+                "(watch: FSEvents replay incomplete; skipped to the journal head and re-measured tracked folders)"
+            );
+        }
+    })
 }
 
 /// FSEvents is macOS-only; elsewhere the watch reports no growth feed.
@@ -1653,6 +1672,21 @@ mod tests {
             !obs.is_empty(),
             "series observations round-trip via the store"
         );
+    }
+
+    #[test]
+    fn growth_lines_escape_control_characters_in_path_names() {
+        let top = vec![velocity::Grower {
+            path: PathBuf::from("/private/tmp/evil\u{1b}]0;owned\u{7}\n(watch: forged line)"),
+            bytes_now: 1 << 30,
+            bytes_per_day: (1u64 << 30) as f64,
+        }];
+        let line = &growth_lines(Path::new("/Users/t"), &top)[0];
+        assert!(
+            !line.chars().any(char::is_control),
+            "raw control characters reach the terminal: {line:?}"
+        );
+        assert!(line.contains("/private/tmp/evil"), "{line}");
     }
 
     #[test]

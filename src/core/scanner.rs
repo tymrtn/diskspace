@@ -1543,6 +1543,9 @@ pub fn measure_path_bounded(
     budget: &ScanBudget,
     max_entries: u64,
 ) -> Result<PathSize> {
+    // Every call costs at least one unit, so a flood of loose files cannot
+    // turn into unbudgeted stats.
+    budget.checkpoint()?;
     let md = match std::fs::symlink_metadata(path) {
         Ok(md) => md,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(PathSize::Missing),
@@ -3001,6 +3004,18 @@ mod tests {
             measure_path_bounded(&root.join("gone"), &root, &budget, 1_000).unwrap(),
             PathSize::Missing
         );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn measuring_a_file_or_missing_path_spends_the_shared_budget() {
+        let root = measure_root("spend");
+        let file = root.join("loose.bin");
+        std::fs::write(&file, b"x").unwrap();
+        let budget = ScanBudget::for_work(2);
+        measure_path_bounded(&file, &root, &budget, 1_000).unwrap();
+        measure_path_bounded(&root.join("gone"), &root, &budget, 1_000).unwrap();
+        assert_eq!(budget.remaining_work(), 0, "a flood of loose files must hit the cap");
         std::fs::remove_dir_all(&root).ok();
     }
 
