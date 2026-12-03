@@ -12,6 +12,9 @@ pub mod rules;
 pub mod safety;
 pub mod scanner;
 pub mod series;
+// API lands before its callers; the watch growth tick wires it in.
+#[allow(dead_code)]
+pub mod velocity;
 
 /// Crate-wide, test-only `$HOME` serialization lock.
 ///
