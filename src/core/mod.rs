@@ -3,8 +3,15 @@ pub mod bundle;
 pub mod candidate;
 pub mod classify;
 pub mod cloud;
+// API lands before its callers; the watch growth tick wires it in.
+#[allow(dead_code)]
+#[cfg(target_os = "macos")]
+pub mod fsevents;
 pub mod fsutil;
 pub mod grant;
+#[allow(dead_code)]
+#[cfg(target_os = "macos")]
+pub mod growth;
 pub mod history;
 pub mod metrics;
 pub mod repack;

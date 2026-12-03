@@ -74,6 +74,12 @@ rand = "0.8"
 ratatui = "0.29"
 crossterm = "0.28"
 
+# macOS FSEvents journal access for the watch growth feed. libc-only bindings;
+# upper-bounded so a breaking 5.x (which pulls in dispatch2/core-foundation)
+# cannot land without review.
+[target.'cfg(target_os = "macos")'.dependencies]
+fsevent-sys = ">=4.1.0, <5"
+
 [profile.release]
 opt-level = 3
 strip = true
