@@ -203,6 +203,12 @@ enum Commands {
         #[command(subcommand)]
         action: WatchAction,
     },
+    /// Preview or clear unused macOS temporary entries
+    #[cfg(target_os = "macos")]
+    Tmp {
+        #[command(subcommand)]
+        action: TmpAction,
+    },
     /// Where is the disk headed? Burn rate, days-to-full projection, and the
     /// top-growing paths over a trailing window (read-only, advisory).
     Trend {
@@ -255,6 +261,19 @@ enum WatchAction {
     Status,
     /// Run one disk-pressure check (called by launchd; you can also run it by hand)
     Run,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Subcommand)]
+enum TmpAction {
+    /// List old, unused temporary entries with allocated size and age
+    List,
+    /// Save a preview by default. Use --yes to apply the saved preview.
+    Dump {
+        /// Save a preview even when --yes is present
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -428,6 +447,11 @@ fn main() -> Result<()> {
             WatchAction::Uninstall => commands::watch::uninstall(&ctx),
             WatchAction::Status => commands::watch::status(&ctx),
             WatchAction::Run => commands::watch::run(&ctx),
+        },
+        #[cfg(target_os = "macos")]
+        Some(Commands::Tmp { action }) => match action {
+            TmpAction::List => commands::tmp_cleanup::list(&ctx),
+            TmpAction::Dump { dry_run } => commands::tmp_cleanup::dump(dry_run, &ctx),
         },
         Some(Commands::Trend { window_days, top }) => commands::trend::run(window_days, top, &ctx),
         Some(Commands::Top { window_days, top }) => commands::top::run(window_days, top),

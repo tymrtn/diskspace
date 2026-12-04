@@ -19,6 +19,8 @@ pub mod scan;
 pub mod selfcheck;
 pub mod status;
 pub mod stow;
+#[cfg(target_os = "macos")]
+pub mod tmp_cleanup;
 pub mod top;
 pub mod trend;
 pub mod undo;

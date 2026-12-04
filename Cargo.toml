@@ -79,6 +79,7 @@ crossterm = "0.28"
 # cannot land without review.
 [target.'cfg(target_os = "macos")'.dependencies]
 fsevent-sys = ">=4.1.0, <5"
+rustix = { version = "1", features = ["fs", "process"] }
 
 [profile.release]
 opt-level = 3

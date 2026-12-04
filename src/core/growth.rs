@@ -8,7 +8,7 @@
 
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -81,7 +81,10 @@ impl GrowthConfig {
                 },
             ],
             home: home.to_path_buf(),
-            excludes: scanner::appdata_excludes(home).to_vec(),
+            excludes: scanner::appdata_excludes(home)
+                .into_iter()
+                .chain([home.join(".diskspace")])
+                .collect(),
             state_file: home.join(".diskspace").join("growth.json"),
             max_entries_per_folder: FOLDER_MAX_ENTRIES,
         }
@@ -213,7 +216,7 @@ fn queue_change(
         } else {
             MAX_PENDING_TRUSTED
         };
-        if pending.len() < cap || samples.contains_key(&folder) {
+        if folder.to_str().is_some() && (pending.len() < cap || samples.contains_key(&folder)) {
             pending.insert(folder);
         }
     };
@@ -374,8 +377,54 @@ fn measure_pending(
     measured
 }
 
+/// Fill available history slots from the recorder's full walk without a second
+/// filesystem traversal. Prefer the largest folders and keep existing history.
+fn seed_baseline(
+    state: &mut GrowthState,
+    cfg: &GrowthConfig,
+    dirs: HashMap<PathBuf, (i64, u64)>,
+    now: i64,
+) {
+    let slots = MAX_TRACKED_FOLDERS.saturating_sub(state.samples.len());
+    if slots == 0 {
+        return;
+    }
+    let mut candidates: Vec<_> = dirs
+        .into_iter()
+        .filter_map(|(path, (_, bytes))| {
+            if state.samples.contains_key(&path)
+                || cfg.excludes.iter().any(|e| path.starts_with(e))
+                || folder_for(&cfg.roots, &state.splits, &path, true).as_ref() != Some(&path)
+            {
+                return None;
+            }
+            Some((std::cmp::Reverse(bytes), path))
+        })
+        .collect();
+    candidates.sort_unstable();
+    for (std::cmp::Reverse(bytes), path) in candidates.into_iter().take(slots) {
+        state.samples.insert(
+            path,
+            vec![Sample {
+                at_unix: now,
+                bytes,
+            }],
+        );
+    }
+}
+
+pub struct FullWalkBaseline {
+    pub journal_head: u64,
+    pub dirs: HashMap<PathBuf, (i64, u64)>,
+}
+
 /// One watch tick: replay changes, re-measure the folders they touched, rank.
-pub fn tick(cfg: &GrowthConfig, budget: &ScanBudget, now: i64) -> Result<GrowthOutcome> {
+pub fn tick(
+    cfg: &GrowthConfig,
+    budget: &ScanBudget,
+    now: i64,
+    baseline: Option<FullWalkBaseline>,
+) -> Result<GrowthOutcome> {
     let mut state = match load_state(&cfg.state_file) {
         Ok(state) => state,
         Err(e) => {
@@ -389,7 +438,20 @@ pub fn tick(cfg: &GrowthConfig, budget: &ScanBudget, now: i64) -> Result<GrowthO
         }
     };
     let started = state.last_event_id.is_none();
-    let replay_complete = {
+    let included = |path: &PathBuf| !cfg.excludes.iter().any(|e| path.starts_with(e));
+    state.samples.retain(|path, _| included(path));
+    state.pending.retain(included);
+    if let Some(FullWalkBaseline { journal_head, dirs }) = baseline {
+        seed_baseline(&mut state, cfg, dirs, now);
+        if started {
+            // Replay from before, so writes during the full walk can be seen
+            // on the next tick even if their folder had already been scanned.
+            state.last_event_id = Some(journal_head);
+        }
+    }
+    let replay_complete = if started && state.last_event_id.is_some() {
+        true
+    } else {
         let GrowthState {
             last_event_id,
             pending,
@@ -461,6 +523,10 @@ mod tests {
 
     #[test]
     fn restart_resumes_from_the_saved_cursor() {
+        if fsevents::current_event_id() == 0 {
+            eprintln!("skipping live replay: host FSEvents journal is unavailable");
+            return;
+        }
         let root = temp_root("cursor");
         let watched = root.join("watched");
         fs::create_dir_all(&watched).unwrap();
@@ -752,6 +818,10 @@ mod tests {
     /// the folder it landed in.
     #[test]
     fn only_the_folder_a_real_change_touched_is_remeasured() {
+        if fsevents::current_event_id() == 0 {
+            eprintln!("skipping live replay: host FSEvents journal is unavailable");
+            return;
+        }
         let root = temp_root("live");
         let watched = root.join("watched");
         let a = watched.join("a");
@@ -780,7 +850,7 @@ mod tests {
         let tick_until = |want: &dyn Fn(&GrowthOutcome) -> bool| {
             let mut out = GrowthOutcome::default();
             for _ in 0..20 {
-                out = tick(&cfg, &budget(), chrono::Utc::now().timestamp()).unwrap();
+                out = tick(&cfg, &budget(), chrono::Utc::now().timestamp(), None).unwrap();
                 if want(&out) {
                     break;
                 }
@@ -789,12 +859,12 @@ mod tests {
             out
         };
 
-        assert!(tick(&cfg, &budget(), 0).unwrap().started);
+        assert!(tick(&cfg, &budget(), 0, None).unwrap().started);
         fs::write(a.join("1.bin"), vec![0u8; 4096]).unwrap();
         fs::write(b.join("1.bin"), vec![0u8; 4096]).unwrap();
         tick_until(&|o| o.measured.contains(&b));
         // Drain any trailing journal entries for b before the real check.
-        tick(&cfg, &budget(), chrono::Utc::now().timestamp()).unwrap();
+        tick(&cfg, &budget(), chrono::Utc::now().timestamp(), None).unwrap();
 
         fs::write(a.join("2.bin"), vec![0u8; 8192]).unwrap();
         let out = tick_until(&|o| !o.measured.is_empty());
@@ -802,5 +872,39 @@ mod tests {
         let state = load_state(&cfg.state_file).unwrap();
         assert!(state.samples.contains_key(&b), "b keeps its earlier sample");
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn stale_cursor_persists_unmeasured_folders_when_work_runs_out() {
+        let home = temp_root("stale");
+        let a = home.join(".hermes/a");
+        let b = home.join(".hermes/b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let mut cfg = GrowthConfig::for_home(&home);
+        cfg.roots.retain(|root| root.path == home);
+        save_state(
+            &cfg.state_file,
+            &GrowthState {
+                last_event_id: Some(u64::MAX),
+                samples: [(a.clone(), vec![s(0, 0)]), (b.clone(), vec![s(0, 0)])].into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let first = tick(&cfg, &ScanBudget::for_work(1), 1, None).unwrap();
+        assert!(!first.replay_complete);
+        assert_eq!(first.measured, [a]);
+        let persisted = load_state(&cfg.state_file).unwrap();
+        assert!(persisted.last_event_id.unwrap() < u64::MAX);
+        assert_eq!(persisted.pending, [b.clone()].into());
+
+        // The persisted retry queue can drain independently of journal input.
+        let mut reloaded = persisted;
+        let resumed = measure_pending(&mut reloaded, &cfg, &ScanBudget::for_work(10), 2);
+        assert_eq!(resumed, [b]);
+        assert!(reloaded.pending.is_empty());
+        fs::remove_dir_all(&home).unwrap();
     }
 }

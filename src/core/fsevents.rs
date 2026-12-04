@@ -15,6 +15,11 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+const LOST_HISTORY: u32 = fse::kFSEventStreamEventFlagUserDropped
+    | fse::kFSEventStreamEventFlagKernelDropped
+    | fse::kFSEventStreamEventFlagEventIdsWrapped
+    | fse::kFSEventStreamEventFlagRootChanged;
+
 /// One thing the journal says changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
@@ -30,25 +35,18 @@ pub enum Change {
 /// Outcome of one history replay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Replay {
-    /// Event id to pass as `since` next time. Never moves backwards. When
-    /// history did not finish it jumps to the journal head read at the start,
-    /// so one oversized backlog cannot stall every later replay; the sink got a
-    /// [`Change::RescanAll`] to cover what was skipped.
+    /// Event id to pass as `since` next time. On lost history, skip at least to
+    /// the head captured at the start (or reset to it for a foreign cursor).
+    /// The sink gets a [`Change::RescanAll`] to cover what was skipped.
     pub resume_from: u64,
-    /// fseventsd reported the end of history before the timeout.
+    /// fseventsd reported the end of history without dropping events.
     pub complete: bool,
 }
 
 /// Map one raw journal entry to a [`Change`], or `None` for entries that carry
 /// no size signal (the end-of-history marker, mount and unmount notices).
 pub fn classify(path: &Path, flags: u32) -> Option<Change> {
-    if flags
-        & (fse::kFSEventStreamEventFlagUserDropped
-            | fse::kFSEventStreamEventFlagKernelDropped
-            | fse::kFSEventStreamEventFlagEventIdsWrapped
-            | fse::kFSEventStreamEventFlagRootChanged)
-        != 0
-    {
+    if flags & LOST_HISTORY != 0 {
         return Some(Change::RescanAll);
     }
     if flags
@@ -97,6 +95,7 @@ struct Collector<'a> {
     /// excluded directory itself, so the callback filters both.
     excludes: &'a [PathBuf],
     history_done: bool,
+    dropped: bool,
     /// Highest id among history entries delivered (the end marker excluded).
     last_history_id: u64,
     panicked: bool,
@@ -123,11 +122,17 @@ extern "C" fn on_events(
                 break;
             }
             let flag = *flags.add(i);
+            if flag & LOST_HISTORY != 0 {
+                collector.dropped = true;
+            }
             if flag & fse::kFSEventStreamEventFlagHistoryDone != 0 {
                 collector.history_done = true;
                 continue;
             }
             collector.last_history_id = collector.last_history_id.max(*ids.add(i));
+            if flag & LOST_HISTORY != 0 {
+                continue;
+            }
             let raw = CStr::from_ptr(*paths.add(i)).to_bytes();
             let path = PathBuf::from(std::ffi::OsString::from_vec(raw.to_vec()));
             if collector.excludes.iter().any(|e| path.starts_with(e)) {
@@ -213,6 +218,7 @@ pub fn replay_since(
         sink,
         excludes,
         history_done: false,
+        dropped: false,
         last_history_id: since,
         panicked: false,
     };
@@ -277,7 +283,7 @@ pub fn replay_since(
     if collector.panicked {
         bail!("FSEvents: change handler panicked");
     }
-    let complete = collector.history_done;
+    let complete = collector.history_done && !collector.dropped;
     if !complete {
         (collector.sink)(Change::RescanAll);
     }
@@ -285,7 +291,7 @@ pub fn replay_since(
         resume_from: if complete {
             collector.last_history_id
         } else {
-            head
+            head.max(collector.last_history_id)
         },
         complete,
     })
@@ -295,6 +301,14 @@ pub fn replay_since(
 mod tests {
     use super::*;
     use std::fs;
+
+    fn journal_available() -> bool {
+        let available = current_event_id() != 0;
+        if !available {
+            eprintln!("skipping live replay: host FSEvents journal is unavailable");
+        }
+        available
+    }
 
     #[test]
     fn dropped_or_coalesced_events_ask_for_a_rescan() {
@@ -376,6 +390,9 @@ mod tests {
 
     #[test]
     fn replay_reports_a_real_write_under_the_root_and_skips_excluded_paths() {
+        if !journal_available() {
+            return;
+        }
         let root = temp_root("replay");
         let kept = root.join("kept");
         let excluded = root.join("excluded");
@@ -402,6 +419,9 @@ mod tests {
 
     #[test]
     fn timed_out_replay_jumps_to_the_journal_head_and_asks_for_a_rescan() {
+        if !journal_available() {
+            return;
+        }
         let root = temp_root("timeout");
         let since = current_event_id();
         fs::write(root.join("x.bin"), b"x").unwrap();
@@ -448,6 +468,9 @@ mod tests {
 
     #[test]
     fn resuming_from_the_returned_cursor_does_not_replay_old_changes() {
+        if !journal_available() {
+            return;
+        }
         let root = temp_root("resume");
         let since = current_event_id();
         fs::write(root.join("first.bin"), b"x").unwrap();

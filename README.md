@@ -158,6 +158,18 @@ Every action writes a JSON line to `~/.diskspace/history.jsonl`:
 
 `diskspace receipt` renders this human-readably. Full audit trail of what was done, when, by which rule, with what actual disk impact.
 
+### 10. Temporary files on macOS
+
+```bash
+diskspace tmp list
+diskspace tmp dump --dry-run
+diskspace tmp dump --yes
+```
+
+`tmp list` shows allocated size and age for eligible regular files and empty directories under `/private/tmp` and the `tmp` directories in `~/.codex`, `~/.claude`, `~/.hermes`, and `~/.openclaw`. An entry must be untouched for more than three days by all three timestamps (access, modification, and status change). The scan skips active handles and working directories, Claude session trees, IPC files, and recognizable model weights, databases, and credentials.
+
+`tmp dump` saves the preview by default. `--yes` applies the last saved preview after checking that each entry still qualifies and matches what was shown. Removals bypass the airlock.
+
 ## Personalization
 
 `diskspace` gets smarter when it knows what you do. On first run, the **crew briefing** asks about your work — pick from a menu. The result lands in `~/.diskspace/profile.toml`:

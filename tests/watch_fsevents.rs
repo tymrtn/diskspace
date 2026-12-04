@@ -1,0 +1,181 @@
+#![cfg(target_os = "macos")]
+
+use serde_json::Value;
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+struct Sandbox(PathBuf);
+
+impl Sandbox {
+    fn new() -> Self {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("diskspace-watch-it-{}-{nonce}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        Self(path.canonicalize().unwrap())
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn read_json(path: &Path) -> Value {
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+fn home_measurements<'a>(output: &'a Value, home: &Path) -> Vec<&'a str> {
+    output["growth"]["measured"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|path| path.as_str().unwrap())
+        .filter(|path| Path::new(path).starts_with(home))
+        .collect()
+}
+
+#[test]
+fn watch_runs_a_baseline_replays_changes_and_recovers_a_stale_cursor() {
+    let sandbox = Sandbox::new();
+    let home = sandbox.0.join("home");
+    let changed = home.join(".hermes/cache");
+    let untouched = home.join(".hermes/sessions");
+    fs::create_dir_all(&changed).unwrap();
+    fs::create_dir_all(&untouched).unwrap();
+    fs::write(changed.join("cache.bin"), vec![3; 4096]).unwrap();
+    fs::write(untouched.join("session.log"), b"initial session").unwrap();
+    // Let fixture-creation events settle before recording the initial cursor.
+    // SAFETY: this parameterless call reads the journal counter.
+    if unsafe { fsevent_sys::FSEventsGetCurrentEventId() } != 0 {
+        std::thread::sleep(Duration::from_secs(2));
+    }
+
+    // Keep host disk pressure and notifications out of the test; filesystem
+    // traversal, FSEvents and persistence still use the shipped binary.
+    let df = sandbox.0.join("df");
+    fs::write(&df, "#!/bin/sh\nprintf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\nlocal 10000 100 9900 1%% /\\n'\n").unwrap();
+    fs::set_permissions(&df, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = std::env::join_paths([
+        sandbox.0.as_path(),
+        Path::new("/usr/bin"),
+        Path::new("/bin"),
+    ])
+    .unwrap();
+    let run = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_diskspace"))
+            .args(["watch", "run", "--json"])
+            .env("HOME", &home)
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let parsed: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(
+            parsed["growth"].is_object(),
+            "{parsed}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        parsed
+    };
+
+    let data = home.join(".diskspace");
+    let tick_file = data.join("tick_state.json");
+    let growth_file = data.join("growth.json");
+    let first = run();
+    assert_eq!(first["growth"]["started"], true);
+    let tick = read_json(&tick_file);
+    let initial_bytes = fs::metadata(changed.join("cache.bin")).unwrap().blocks() * 512;
+    assert_eq!(
+        tick["dir_mtimes"][changed.to_str().unwrap()][1],
+        initial_bytes
+    );
+    assert!(tick["last_full_walk"].as_str().unwrap() > "1970");
+    let changed_key = changed.to_str().unwrap();
+    let untouched_key = untouched.to_str().unwrap();
+    let mut baseline = read_json(&growth_file);
+    assert!(baseline["last_event_id"].is_u64());
+    assert_eq!(baseline["samples"][changed_key][0]["bytes"], initial_bytes);
+    assert_eq!(
+        baseline["samples"][untouched_key].as_array().unwrap().len(),
+        1
+    );
+
+    if baseline["last_event_id"] == 0 {
+        eprintln!("skipping live replay: host FSEvents journal is unavailable");
+    } else {
+        // Age just the existing samples to exercise the daily rate without waiting
+        // for the production one-hour minimum span. Leave the journal cursor intact.
+        let samples = baseline["samples"].as_object_mut().unwrap();
+        for history in samples.values_mut() {
+            let at = &mut history[0]["at_unix"];
+            *at = Value::from(at.as_i64().unwrap() - 3_601);
+        }
+        fs::write(&growth_file, serde_json::to_vec(&baseline).unwrap()).unwrap();
+        let grown = changed.join("cache.bin");
+        fs::write(&grown, vec![7; 128 * 1024]).unwrap();
+        let expected = fs::metadata(&grown).unwrap().blocks() * 512;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let later = run();
+            assert_eq!(later["growth"]["started"], false);
+            assert_eq!(later["growth"]["replay_complete"], true);
+            let measured = home_measurements(&later, &home);
+            if !measured.is_empty() {
+                assert_eq!(measured, [changed_key]);
+                assert!(
+                    later["growth"]["top"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|entry| {
+                            entry["path"] == changed_key && entry["bytes_now"] == expected
+                        }),
+                    "{later}"
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "FSEvents did not replay {changed_key}"
+            );
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        assert_eq!(
+            read_json(&tick_file)["last_full_walk"],
+            tick["last_full_walk"]
+        );
+        let saved = read_json(&growth_file);
+        assert_eq!(
+            saved["samples"][untouched_key],
+            baseline["samples"][untouched_key]
+        );
+        assert_eq!(saved["samples"][changed_key][1]["bytes"], expected);
+    }
+
+    let mut saved = read_json(&growth_file);
+    saved["last_event_id"] = Value::from(u64::MAX);
+    fs::write(&growth_file, serde_json::to_vec(&saved).unwrap()).unwrap();
+    let recovered = run();
+    assert_eq!(recovered["growth"]["replay_complete"], false);
+    let mut measured = home_measurements(&recovered, &home);
+    measured.sort_unstable();
+    assert_eq!(measured, [changed_key, untouched_key]);
+    assert_eq!(recovered["growth"]["pending"], 0);
+    assert!(read_json(&growth_file)["last_event_id"].as_u64().unwrap() < u64::MAX);
+    assert_eq!(
+        read_json(&tick_file)["last_full_walk"],
+        tick["last_full_walk"]
+    );
+}

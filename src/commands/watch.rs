@@ -497,7 +497,16 @@ fn watch_scan_budget() -> scanner::ScanBudget {
 }
 
 fn run_with_scan_budget(ctx: &Context, scan_budget: &scanner::ScanBudget) -> Result<()> {
-    let home = home_dir()?;
+    // FSEvents reports canonical paths (not aliases such as /var on macOS).
+    let home = home_dir()?.canonicalize().context("resolving HOME")?;
+    let data_dir = profile::data_dir();
+    fs::create_dir_all(&data_dir)?;
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(data_dir.join("watch.lock"))?;
+    lock.try_lock().context("acquiring the watch tick lock")?;
     let (free_bytes, total_bytes) = df_free_and_total(&home).context("reading df")?;
     let pct_free = if total_bytes > 0 {
         (free_bytes as f64 / total_bytes as f64 * 100.0) as f32
@@ -585,7 +594,7 @@ fn run_with_scan_budget(ctx: &Context, scan_budget: &scanner::ScanBudget) -> Res
     let trueup_due =
         now.signed_duration_since(tick_state.last_full_walk) >= chrono::Duration::hours(24);
     let trueup_deferred = trueup_due && trueup_retry_deferred(prior.last_trueup_failure_ts, now);
-    let recorder = if trueup_deferred {
+    let mut recorder = if trueup_deferred {
         None
     } else {
         record_tick_with_budget(&home, scan_budget)
@@ -601,7 +610,7 @@ fn run_with_scan_budget(ctx: &Context, scan_budget: &scanner::ScanBudget) -> Res
         Some(now)
     };
 
-    let growth = growth_tick(&home, scan_budget, now);
+    let growth = growth_tick(&home, scan_budget, now, recorder.as_mut());
 
     let new_state = WatchState {
         last_level: Some(level),
@@ -746,19 +755,21 @@ fn growth_tick(
     home: &Path,
     scan_budget: &scanner::ScanBudget,
     now: chrono::DateTime<chrono::Utc>,
+    recorder: Option<&mut RecorderOutcome>,
 ) -> Option<velocity::GrowthOutcome> {
     use crate::core::growth;
     growth::tick(
         &growth::GrowthConfig::for_home(home),
         scan_budget,
         now.timestamp(),
+        recorder.and_then(|outcome| outcome.baseline.take()),
     )
     .map_err(|e| eprintln!("(watch: growth feed skipped: {:#})", e))
     .ok()
     .inspect(|outcome| {
         if !outcome.replay_complete {
             eprintln!(
-                "(watch: FSEvents replay incomplete; skipped to the journal head and re-measured tracked folders)"
+                "(watch: FSEvents replay incomplete; queued tracked folders for a bounded rescan)"
             );
         }
     })
@@ -770,6 +781,7 @@ fn growth_tick(
     _home: &Path,
     _scan_budget: &scanner::ScanBudget,
     _now: chrono::DateTime<chrono::Utc>,
+    _recorder: Option<&mut RecorderOutcome>,
 ) -> Option<velocity::GrowthOutcome> {
     None
 }
@@ -921,6 +933,8 @@ fn record_tick(home: &Path, free_bytes: u64, total_bytes: u64) -> Option<String>
 
 struct RecorderOutcome {
     advisory: Option<String>,
+    #[cfg(target_os = "macos")]
+    baseline: Option<crate::core::growth::FullWalkBaseline>,
 }
 
 fn record_tick_with_budget(
@@ -942,6 +956,8 @@ fn record_tick_with_budget(
     // Compute in an isolated worker with no durable writes. Only after a complete
     // outcome reaches this caller do we append observations and advance state;
     // a hard timeout therefore cannot publish half of a measurement tick.
+    #[cfg(target_os = "macos")]
+    let journal_head = crate::core::fsevents::current_event_id();
     let outcome = match scanner::measure_tick_bounded(home, &rules, &state, scan_budget) {
         Ok(o) => o,
         Err(e) => {
@@ -962,6 +978,13 @@ fn record_tick_with_budget(
 
     Some(RecorderOutcome {
         advisory: outcome.advisory,
+        #[cfg(target_os = "macos")]
+        baseline: outcome
+            .widened_to_full
+            .then_some(crate::core::growth::FullWalkBaseline {
+                journal_head,
+                dirs: outcome.next_state.dir_mtimes,
+            }),
     })
 }
 
