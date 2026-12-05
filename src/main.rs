@@ -181,6 +181,11 @@ enum Commands {
         #[arg(long, default_value = "airlock")]
         mode: String,
     },
+    /// Inventory and prune stale local Git worktrees and branches
+    Git {
+        #[command(subcommand)]
+        action: GitAction,
+    },
     /// Apply a previously-built plan by hash, re-validating every step LIVE first (phase 2)
     Apply {
         /// The plan hash printed by `diskspace plan`
@@ -249,6 +254,24 @@ enum Commands {
         #[command(subcommand)]
         action: GrantAction,
     },
+}
+
+#[derive(Subcommand)]
+enum GitAction {
+    /// Inventory repositories without writing to disk
+    Scan {
+        /// Code folder to scan (repeatable, defaults to paths.code_roots)
+        #[arg(long = "root", value_name = "PATH")]
+        roots: Vec<PathBuf>,
+    },
+    /// Scan and save a prune plan outside the repositories
+    Plan {
+        /// Code folder to scan (repeatable, defaults to paths.code_roots)
+        #[arg(long = "root", value_name = "PATH")]
+        roots: Vec<PathBuf>,
+    },
+    /// Preview the saved plan, or recheck and apply it with --yes
+    Prune,
 }
 
 #[derive(Subcommand)]
@@ -437,6 +460,11 @@ fn main() -> Result<()> {
             commands::doctor::run(need, min_free, grant_ref, &ctx)
         }
         Some(Commands::Plan { need, mode }) => commands::plan::run(&need, &mode, &ctx),
+        Some(Commands::Git { action }) => match action {
+            GitAction::Scan { roots } => commands::git_prune::scan(roots, false, &ctx),
+            GitAction::Plan { roots } => commands::git_prune::scan(roots, true, &ctx),
+            GitAction::Prune => commands::git_prune::prune(&ctx),
+        },
         Some(Commands::Apply { plan_hash }) => commands::apply::run(&plan_hash, grant_ref, &ctx),
         Some(Commands::Guard { exec, need }) => {
             commands::guard::run(&exec, need.as_deref(), grant_ref, &ctx)

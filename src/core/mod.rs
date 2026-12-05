@@ -6,6 +6,7 @@ pub mod cloud;
 #[cfg(target_os = "macos")]
 pub mod fsevents;
 pub mod fsutil;
+pub mod git_prune;
 pub mod grant;
 #[cfg(target_os = "macos")]
 pub mod growth;

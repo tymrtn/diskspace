@@ -31,6 +31,9 @@ pub struct Domain {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct PathPolicies {
+    /// Roots scanned by `diskspace git` when no `--root` is given.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub code_roots: Vec<PathBuf>,
     #[serde(default)]
     pub never_touch: Vec<String>,
     #[serde(default)]

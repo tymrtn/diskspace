@@ -6,6 +6,7 @@ pub mod classify;
 pub mod detect;
 pub mod doctor;
 pub mod explain;
+pub mod git_prune;
 pub mod grant_cmd;
 pub mod guard;
 pub mod hunt;

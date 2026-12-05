@@ -170,6 +170,19 @@ diskspace tmp dump --yes
 
 `tmp dump` saves the preview by default. `--yes` applies the last saved preview after checking that each entry still qualifies and matches what was shown. Removals bypass the airlock.
 
+### 11. Stale Git worktrees and branches
+
+```bash
+diskspace git scan --quiet
+diskspace git plan
+diskspace git prune
+diskspace git prune --yes
+```
+
+`git scan` inventories repositories recursively using local Git refs. `git plan` runs the same checks and saves the latest plan to `~/.diskspace/git-prune-plan.json`. Both accept repeatable `--root PATH` arguments and otherwise use `paths.code_roots` in `profile.toml`, falling back to existing `~/Code` and `~/Dropbox/Code` folders. Use `--json` for item-level decisions or `--quiet` for totals.
+
+`git prune` previews the saved plan. With `--yes`, it rechecks the planned worktrees and branch tips, then uses Git's regular worktree removal and `git branch -d`. A worktree needs seven days of inactivity, a reachable HEAD, and a clean checkout. Recognized ignored output directories must have a corresponding tracked project manifest. A squash match requires a gone upstream and the same tree as `main` or `origin/main`. Git's branch deletion check still applies to squash matches.
+
 ## Personalization
 
 `diskspace` gets smarter when it knows what you do. On first run, the **crew briefing** asks about your work — pick from a menu. The result lands in `~/.diskspace/profile.toml`:
