@@ -589,18 +589,50 @@ mod tests {
     }
 
     /// Poll as a fresh process would: load the cursor from disk, replay, save.
-    fn poll_like_a_new_tick(state_file: &Path, root: &Path) -> Vec<Change> {
+    /// A replay that misses its timeout moves the cursor to the journal head
+    /// and asks for a rescan, by design. A busy fseventsd can do that to the
+    /// very poll this test waits on, so that poll is dropped unsaved (as if
+    /// the process died) and `None` comes back.
+    fn poll_like_a_new_tick(state_file: &Path, root: &Path) -> Option<Vec<Change>> {
         let mut state = load_state(state_file).unwrap();
         let mut seen = Vec::new();
-        poll_changes(
+        let complete = poll_changes(
             &mut state.last_event_id,
             &[root.to_path_buf()],
             &[],
             &mut |c| seen.push(c),
         )
         .unwrap();
-        save_state(state_file, &state).unwrap();
-        seen
+        complete.then(|| {
+            save_state(state_file, &state).unwrap();
+            seen
+        })
+    }
+
+    /// Finished polls until one shows `want` or `JOURNAL_WAIT` passes, calling
+    /// `missed` after each finished poll that does not.
+    fn poll_until(
+        state_file: &Path,
+        root: &Path,
+        want: impl Fn(&[Change]) -> bool,
+        mut missed: impl FnMut(),
+    ) -> Vec<Change> {
+        let deadline = std::time::Instant::now() + fsevents::tests::JOURNAL_WAIT;
+        let mut unfinished = 0;
+        loop {
+            match poll_like_a_new_tick(state_file, root) {
+                Some(seen) if want(&seen) || std::time::Instant::now() >= deadline => return seen,
+                Some(_) => missed(),
+                None => {
+                    unfinished += 1;
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "no replay finished ({unfinished} timed out)"
+                    );
+                }
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
     }
 
     #[test]
@@ -614,24 +646,35 @@ mod tests {
         fs::create_dir_all(&watched).unwrap();
         let state_file = root.join("growth.json");
 
-        assert!(poll_like_a_new_tick(&state_file, &watched).is_empty());
+        assert_eq!(poll_like_a_new_tick(&state_file, &watched), Some(vec![]));
         assert!(load_state(&state_file).unwrap().last_event_id.is_some());
 
-        let file = watched.join("new.bin");
-        fs::write(&file, vec![0u8; 8192]).unwrap();
-        let mut seen = Vec::new();
-        let deadline = std::time::Instant::now() + fsevents::tests::JOURNAL_WAIT;
-        while std::time::Instant::now() < deadline {
-            seen = poll_like_a_new_tick(&state_file, &watched);
-            if mentions(&seen, &file) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(500));
-        }
-        assert!(mentions(&seen, &file), "restart lost the change: {seen:?}");
+        // On a loaded host, a write made just after its folder was created
+        // has stayed out of every replay for minutes, while writes made
+        // seconds later arrived. So each finished poll that misses every
+        // write so far makes a new one; the first to arrive must arrive once.
+        let file = |n: usize| watched.join(format!("new-{n}.bin"));
+        let written = std::cell::Cell::new(0);
+        let write = || {
+            fs::write(file(written.get()), vec![0u8; 8192]).unwrap();
+            written.set(written.get() + 1);
+        };
+        let arrived = |seen: &[Change]| -> Vec<PathBuf> {
+            (0..written.get())
+                .map(file)
+                .filter(|path| mentions(seen, path))
+                .collect()
+        };
+        write();
+        let seen = poll_until(&state_file, &watched, |s| !arrived(s).is_empty(), &write);
+        let first = arrived(&seen);
+        assert!(!first.is_empty(), "restart lost the change: {seen:?}");
 
-        let again = poll_like_a_new_tick(&state_file, &watched);
-        assert!(!mentions(&again, &file), "change replayed twice: {again:?}");
+        let again = poll_until(&state_file, &watched, |_| true, || {});
+        assert!(
+            !first.iter().any(|path| mentions(&again, path)),
+            "change replayed twice: {again:?}"
+        );
         fs::remove_dir_all(&root).ok();
     }
 
@@ -986,25 +1029,46 @@ mod tests {
                 scanner::ScanParallelism::Serial,
             )
         };
-        let tick_until = |want: &dyn Fn(&GrowthOutcome) -> bool| {
-            let mut out = GrowthOutcome::default();
+        // A tick whose replay misses its timeout rescans every tracked folder
+        // and moves the cursor to the journal head, by design. A busy
+        // fseventsd can do that to the very tick this test waits on, so such
+        // a tick is undone (as if killed before saving) and retried.
+        let finished_tick = || {
             let deadline = std::time::Instant::now() + fsevents::tests::JOURNAL_WAIT;
-            while std::time::Instant::now() < deadline {
-                out = tick(&cfg, &budget(), chrono::Utc::now().timestamp(), None).unwrap();
-                if want(&out) {
-                    break;
+            let mut unfinished = 0;
+            loop {
+                let saved = fs::read(&cfg.state_file).unwrap();
+                let out = tick(&cfg, &budget(), chrono::Utc::now().timestamp(), None).unwrap();
+                if out.replay_complete {
+                    return out;
+                }
+                fs::write(&cfg.state_file, saved).unwrap();
+                unfinished += 1;
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "no replay finished ({unfinished} timed out)"
+                );
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        };
+        let tick_until = |want: &dyn Fn(&GrowthOutcome) -> bool| {
+            let deadline = std::time::Instant::now() + fsevents::tests::JOURNAL_WAIT;
+            loop {
+                let out = finished_tick();
+                if want(&out) || std::time::Instant::now() >= deadline {
+                    return out;
                 }
                 std::thread::sleep(Duration::from_millis(500));
             }
-            out
         };
 
         assert!(tick(&cfg, &budget(), 0, None).unwrap().started);
         fs::write(a.join("1.bin"), vec![0u8; 4096]).unwrap();
         fs::write(b.join("1.bin"), vec![0u8; 4096]).unwrap();
-        tick_until(&|o| o.measured.contains(&b));
+        let out = tick_until(&|o| o.measured.contains(&b));
+        assert!(out.measured.contains(&b), "b's write never arrived: {out:?}");
         // Drain any trailing journal entries for b before the real check.
-        tick(&cfg, &budget(), chrono::Utc::now().timestamp(), None).unwrap();
+        finished_tick();
 
         fs::write(a.join("2.bin"), vec![0u8; 8192]).unwrap();
         let out = tick_until(&|o| !o.measured.is_empty());

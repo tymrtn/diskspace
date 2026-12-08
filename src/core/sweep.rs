@@ -33,6 +33,9 @@ pub const MIN_AGE_SECS: i64 = 3 * 86_400;
 const LISTING_MAX_AGE_SECS: i64 = 86_400;
 const MAX_WORKERS: usize = 8;
 
+/// Each walked item's path, whether its walk finished, and its fresh listings.
+type Walked = Vec<(PathBuf, bool, Vec<(String, Listing)>)>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
@@ -273,7 +276,7 @@ pub fn run(
         .min(MAX_WORKERS);
 
     let mut totals = Totals::default();
-    let mut walked: Vec<(PathBuf, bool, Vec<(String, Listing)>)> = Vec::new();
+    let mut walked: Walked = Vec::new();
     std::thread::scope(|scope| {
         let (tx, rx) = mpsc::channel();
         for _ in 0..workers {
@@ -345,7 +348,7 @@ pub fn run(
 fn next_cache(
     roots: &[PathBuf],
     old: &Cache,
-    walked: Vec<(PathBuf, bool, Vec<(String, Listing)>)>,
+    walked: Walked,
 ) -> Cache {
     let complete: HashMap<&Path, bool> = walked
         .iter()

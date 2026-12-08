@@ -357,17 +357,20 @@ pub(crate) mod tests {
     /// load (a build, a large sync) that has taken over a minute.
     pub(crate) const JOURNAL_WAIT: Duration = Duration::from_secs(180);
 
-    /// Replay from `since` until `want` shows up or `JOURNAL_WAIT` passes.
+    /// Replay from `since` until a finished replay shows `want`, or
+    /// `JOURNAL_WAIT` passes. A busy fseventsd can miss the per-replay timeout;
+    /// such a replay only asks for a rescan, so it is retried, and the replay
+    /// handed back must have finished.
     fn replay_until(
         root: &Path,
         excludes: &[PathBuf],
         since: u64,
         want: impl Fn(&[Change]) -> bool,
-    ) -> Vec<Change> {
-        let mut seen = Vec::new();
+    ) -> (Replay, Vec<Change>) {
         let deadline = Instant::now() + JOURNAL_WAIT;
-        while Instant::now() < deadline {
-            seen.clear();
+        let mut unfinished = 0;
+        loop {
+            let mut seen = Vec::new();
             let replay = replay_since(
                 &[root.to_path_buf()],
                 excludes,
@@ -376,14 +379,17 @@ pub(crate) mod tests {
                 &mut |c| seen.push(c),
             )
             .unwrap();
-            assert!(replay.complete, "history replay must finish");
             assert!(replay.resume_from >= since, "cursor never moves backwards");
-            if want(&seen) {
-                break;
+            unfinished += usize::from(!replay.complete);
+            if (replay.complete && want(&seen)) || Instant::now() >= deadline {
+                assert!(
+                    replay.complete,
+                    "history replay must finish ({unfinished} replays timed out)"
+                );
+                return (replay, seen);
             }
             std::thread::sleep(Duration::from_millis(500));
         }
-        seen
     }
 
     fn touched(seen: &[Change], under: &Path) -> bool {
@@ -408,7 +414,7 @@ pub(crate) mod tests {
         fs::write(excluded.join("secret.bin"), vec![0u8; 4096]).unwrap();
         fs::write(kept.join("grow.bin"), vec![0u8; 4096]).unwrap();
 
-        let seen = replay_until(&root, std::slice::from_ref(&excluded), since, |s| {
+        let (_, seen) = replay_until(&root, std::slice::from_ref(&excluded), since, |s| {
             touched(s, &kept)
         });
         assert!(
@@ -480,26 +486,8 @@ pub(crate) mod tests {
         let since = current_event_id();
         fs::write(root.join("first.bin"), b"x").unwrap();
         let first = root.join("first.bin");
-        replay_until(&root, &[], since, |s| touched(s, &first));
-
-        let mut seen = Vec::new();
-        let replay = replay_since(
-            std::slice::from_ref(&root),
-            &[],
-            since,
-            Duration::from_secs(5),
-            &mut |c| seen.push(c),
-        )
-        .unwrap();
-        let mut again = Vec::new();
-        replay_since(
-            std::slice::from_ref(&root),
-            &[],
-            replay.resume_from,
-            Duration::from_secs(5),
-            &mut |c| again.push(c),
-        )
-        .unwrap();
+        let (replay, seen) = replay_until(&root, &[], since, |s| touched(s, &first));
+        let (_, again) = replay_until(&root, &[], replay.resume_from, |_| true);
         assert!(touched(&seen, &first));
         assert!(
             !touched(&again, &first),

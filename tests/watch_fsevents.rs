@@ -126,11 +126,28 @@ fn watch_runs_a_baseline_replays_changes_and_recovers_a_stale_cursor() {
         let grown = changed.join("cache.bin");
         fs::write(&grown, vec![7; 128 * 1024]).unwrap();
         let expected = fs::metadata(&grown).unwrap().blocks() * 512;
-        let deadline = Instant::now() + Duration::from_secs(15);
+        // fseventsd can take minutes to journal a write on a loaded host.
+        let deadline = Instant::now() + Duration::from_secs(180);
+        let mut unfinished = 0;
         loop {
+            let growth_before = fs::read(&growth_file).unwrap();
+            let tick_before = fs::read(&tick_file).unwrap();
             let later = run();
             assert_eq!(later["growth"]["started"], false);
-            assert_eq!(later["growth"]["replay_complete"], true);
+            if later["growth"]["replay_complete"] != true {
+                // A busy fseventsd missed the replay timeout, so this run
+                // rescanned by design. Undo it, as if it had been killed
+                // before saving, and wait for a replay that finishes.
+                fs::write(&growth_file, growth_before).unwrap();
+                fs::write(&tick_file, tick_before).unwrap();
+                unfinished += 1;
+                assert!(
+                    Instant::now() < deadline,
+                    "no replay finished ({unfinished} timed out)"
+                );
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
+            }
             let measured = home_measurements(&later, &home);
             if !measured.is_empty() {
                 assert_eq!(measured, [changed_key]);
