@@ -34,6 +34,13 @@ const MIN_RATE_SPAN_SECS: i64 = 3_600;
 const MIN_GROWER_BYTES_PER_DAY: f64 = 1024.0 * 1024.0;
 /// Cap on tracked folders; the least recently changed are dropped first.
 const MAX_TRACKED_FOLDERS: usize = 2_000;
+/// fseventsd can deliver a change minutes late or drop it, and a file growing
+/// in place leaves its directory's mtime alone, so tracked folders not
+/// measured for this long are re-measured directly, oldest check first.
+const VERIFY_AFTER_SECS: i64 = 900;
+/// Entries one tick may spend on those re-checks; a check already started
+/// finishes, so a tick can overrun this by at most one folder.
+const VERIFY_MAX_ENTRIES: u64 = 20_000;
 pub const TOP_GROWERS: usize = 3;
 
 /// A tree whose folders sit `depth` path components below `path`.
@@ -120,6 +127,10 @@ pub struct GrowthState {
     /// Size history per folder, oldest first.
     #[serde(default)]
     pub samples: BTreeMap<PathBuf, Vec<Sample>>,
+    /// When a direct re-check last found a folder unchanged. An unchanged size
+    /// adds no sample, so the history keeps its shape.
+    #[serde(default)]
+    pub verified: BTreeMap<PathBuf, i64>,
 }
 
 /// Load the state. A missing file is a fresh start; an unreadable or corrupt
@@ -330,6 +341,10 @@ fn prune(state: &mut GrowthState, now: i64) {
             state.samples.remove(&p);
         }
     }
+    let GrowthState {
+        verified, samples, ..
+    } = state;
+    verified.retain(|p, _| samples.contains_key(p));
 }
 
 /// Re-measure pending folders, smallest known first, until the shared budget
@@ -375,6 +390,69 @@ fn measure_pending(
         state.pending.remove(&folder);
     }
     measured
+}
+
+/// Re-measure tracked folders whose last check is older than
+/// `VERIFY_AFTER_SECS`, oldest first, within `VERIFY_MAX_ENTRIES`. A folder
+/// whose size moved gets a sample and is returned; an unchanged one only has
+/// its check time updated.
+fn verify_tracked(
+    state: &mut GrowthState,
+    cfg: &GrowthConfig,
+    budget: &ScanBudget,
+    now: i64,
+) -> Vec<PathBuf> {
+    let mut due: Vec<(i64, PathBuf)> = state
+        .samples
+        .iter()
+        .filter(|(path, _)| !state.pending.contains(*path))
+        .filter_map(|(path, v)| {
+            let sampled = v.last()?.at_unix;
+            let checked = state.verified.get(path).map_or(sampled, |&t| t.max(sampled));
+            (now - checked >= VERIFY_AFTER_SECS).then(|| (checked, path.clone()))
+        })
+        .collect();
+    due.sort_unstable();
+    let mut spent = 0u64;
+    let mut changed = Vec::new();
+    for (_, folder) in due {
+        if spent >= VERIFY_MAX_ENTRIES {
+            break;
+        }
+        let before = budget.remaining_work();
+        let size =
+            scanner::measure_path_bounded(&folder, &cfg.home, budget, cfg.max_entries_per_folder);
+        spent += before.saturating_sub(budget.remaining_work());
+        match size {
+            Ok(PathSize::Bytes(bytes)) => {
+                let history = state.samples.entry(folder.clone()).or_default();
+                if history.last().map(|s| s.bytes) != Some(bytes) {
+                    record_sample(
+                        history,
+                        Sample {
+                            at_unix: now,
+                            bytes,
+                        },
+                    );
+                    changed.push(folder.clone());
+                }
+                state.verified.insert(folder, now);
+            }
+            Ok(PathSize::Missing) => {
+                state.samples.remove(&folder);
+            }
+            Ok(PathSize::TooLarge) => {
+                state.samples.remove(&folder);
+                state.splits.insert(folder);
+            }
+            Err(_) if budget.is_exhausted() => break,
+            // Unreadable: check again after the interval, not every tick.
+            Err(_) => {
+                state.verified.insert(folder, now);
+            }
+        }
+    }
+    changed
 }
 
 /// Fill available history slots from the recorder's full walk without a second
@@ -457,6 +535,7 @@ pub fn tick(
             pending,
             splits,
             samples,
+            ..
         } = &mut state;
         poll_changes(
             last_event_id,
@@ -468,7 +547,10 @@ pub fn tick(
     // Cursor and pending folders land together, so a tick killed while
     // measuring loses no changes.
     save_state(&cfg.state_file, &state)?;
-    let measured = measure_pending(&mut state, cfg, budget, now);
+    let mut measured = measure_pending(&mut state, cfg, budget, now);
+    if !started {
+        measured.extend(verify_tracked(&mut state, cfg, budget, now));
+    }
     prune(&mut state, now);
     save_state(&cfg.state_file, &state)?;
     Ok(GrowthOutcome {
@@ -538,7 +620,8 @@ mod tests {
         let file = watched.join("new.bin");
         fs::write(&file, vec![0u8; 8192]).unwrap();
         let mut seen = Vec::new();
-        for _ in 0..20 {
+        let deadline = std::time::Instant::now() + fsevents::tests::JOURNAL_WAIT;
+        while std::time::Instant::now() < deadline {
             seen = poll_like_a_new_tick(&state_file, &watched);
             if mentions(&seen, &file) {
                 break;
@@ -814,6 +897,62 @@ mod tests {
         fs::remove_dir_all(&root).ok();
     }
 
+    #[test]
+    fn growth_the_feed_never_reported_is_caught_by_the_direct_recheck() {
+        use std::os::unix::fs::MetadataExt;
+        let root = temp_root("verify");
+        let [grown, same, fresh, stale] = ["grown", "same", "fresh", "stale"].map(|n| root.join(n));
+        for d in [&grown, &same, &fresh, &stale] {
+            fs::create_dir_all(d).unwrap();
+            fs::write(d.join("f.bin"), vec![0u8; 4096]).unwrap();
+        }
+        let bytes = |d: &Path| fs::metadata(d.join("f.bin")).unwrap().blocks() * 512;
+        let cfg = GrowthConfig {
+            roots: vec![WatchRoot {
+                path: root.clone(),
+                depth: 1,
+                world_writable: false,
+            }],
+            home: root.clone(),
+            excludes: vec![],
+            state_file: root.join("growth.json"),
+            max_entries_per_folder: FOLDER_MAX_ENTRIES,
+        };
+        let now = 10 * DAY;
+        let mut state = GrowthState::default();
+        for d in [&grown, &same, &fresh] {
+            state.samples.insert(d.clone(), vec![s(now - DAY, bytes(d))]);
+        }
+        state.samples.insert(stale.clone(), vec![s(now - 2 * DAY, bytes(&stale))]);
+        state.verified.insert(fresh.clone(), now - 60);
+        // Rewritten in place: no new entry, so the directory mtime is unchanged.
+        for d in [&grown, &fresh, &stale] {
+            fs::write(d.join("f.bin"), vec![0u8; 64 * 1024]).unwrap();
+        }
+
+        // Work for one folder and its one file: only the oldest due folder
+        // gets its check.
+        let changed = verify_tracked(&mut state, &cfg, &ScanBudget::for_work(2), now);
+        assert_eq!(changed, vec![stale.clone()]);
+
+        let changed = verify_tracked(&mut state, &cfg, &ScanBudget::for_work(1_000), now);
+        assert_eq!(changed, vec![grown.clone()]);
+        assert_eq!(state.samples[&grown].last(), Some(&s(now, bytes(&grown))));
+        assert_eq!(
+            state.samples[&same],
+            vec![s(now - DAY, bytes(&same))],
+            "an unchanged size adds no sample"
+        );
+        assert_eq!(state.verified[&same], now);
+        assert_eq!(
+            state.samples[&fresh].len(),
+            1,
+            "checked a minute ago, so not due yet"
+        );
+        assert!(verify_tracked(&mut state, &cfg, &ScanBudget::for_work(1_000), now + 60).is_empty());
+        fs::remove_dir_all(&root).ok();
+    }
+
     /// Acceptance: a real write seen through the FSEvents feed re-measures only
     /// the folder it landed in.
     #[test]
@@ -849,7 +988,8 @@ mod tests {
         };
         let tick_until = |want: &dyn Fn(&GrowthOutcome) -> bool| {
             let mut out = GrowthOutcome::default();
-            for _ in 0..20 {
+            let deadline = std::time::Instant::now() + fsevents::tests::JOURNAL_WAIT;
+            while std::time::Instant::now() < deadline {
                 out = tick(&cfg, &budget(), chrono::Utc::now().timestamp(), None).unwrap();
                 if want(&out) {
                     break;

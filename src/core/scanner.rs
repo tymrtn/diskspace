@@ -120,6 +120,11 @@ impl ScanBudget {
                 .is_some_and(|deadline| Instant::now() >= deadline)
     }
 
+    /// Work units left, so a caller can tell how much one measurement cost.
+    pub fn remaining_work(&self) -> u64 {
+        self.inner.remaining_work.load(Ordering::Relaxed)
+    }
+
     /// The wall-clock deadline (as opposed to the work cap) has passed.
     pub fn deadline_passed(&self) -> bool {
         self.inner
@@ -135,11 +140,6 @@ impl ScanBudget {
 
     pub fn parallelism(&self) -> ScanParallelism {
         self.inner.parallelism
-    }
-
-    #[cfg(test)]
-    pub(crate) fn remaining_work(&self) -> u64 {
-        self.inner.remaining_work.load(Ordering::Relaxed)
     }
 }
 

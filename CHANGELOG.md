@@ -48,6 +48,14 @@ All notable changes to `diskspace` are recorded here. Dates are `YYYY-MM-DD`.
   - The audit log (`~/.diskspace/grants.jsonl`) records a per-action fingerprint
     derived from the grant signature — binding, never leaking the signature.
 
+### Fixed
+
+- **`diskspace watch` catches folder growth that FSEvents reports late or not
+  at all.** fseventsd can deliver a change minutes late, and a file growing in
+  place leaves its directory's mtime unchanged. Each tick now directly
+  re-measures tracked folders not checked in the last 15 minutes, oldest
+  first, capped at 20,000 entries per tick. An unchanged size adds no sample.
+
 ### Changed (behavior change — actuation builds only)
 
 - In a build with the **`actuation`** feature, a non-interactive (`--json`/`--yes`)

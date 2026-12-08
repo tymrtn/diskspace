@@ -298,7 +298,7 @@ pub fn replay_since(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs;
 
@@ -352,8 +352,12 @@ mod tests {
         p.canonicalize().unwrap()
     }
 
-    /// Replay from `since` until `want` shows up or ~10 s pass. fseventsd
-    /// journals asynchronously, so a write from a moment ago may need a beat.
+    /// How long a live test waits for fseventsd to journal its write. A write
+    /// reaches the history replay only once fseventsd has logged it; under
+    /// load (a build, a large sync) that has taken over a minute.
+    pub(crate) const JOURNAL_WAIT: Duration = Duration::from_secs(180);
+
+    /// Replay from `since` until `want` shows up or `JOURNAL_WAIT` passes.
     fn replay_until(
         root: &Path,
         excludes: &[PathBuf],
@@ -361,7 +365,8 @@ mod tests {
         want: impl Fn(&[Change]) -> bool,
     ) -> Vec<Change> {
         let mut seen = Vec::new();
-        for _ in 0..20 {
+        let deadline = Instant::now() + JOURNAL_WAIT;
+        while Instant::now() < deadline {
             seen.clear();
             let replay = replay_since(
                 &[root.to_path_buf()],
