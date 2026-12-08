@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -45,6 +45,7 @@ pub enum Reason {
     Recent,
     ScratchActive,
     OpenFiles,
+    SymlinkTarget,
     AgeUnknown,
     TrackedChanges,
     UntrackedFiles,
@@ -75,6 +76,7 @@ impl Reason {
             Self::Recent => "modified within seven days",
             Self::ScratchActive => "agent scratch modified within the idle window",
             Self::OpenFiles => "a process has files open in the worktree",
+            Self::SymlinkTarget => "another checkout's symlink points into it",
             Self::AgeUnknown => "activity age unavailable",
             Self::TrackedChanges => "tracked changes",
             Self::UntrackedFiles => "untracked files",
@@ -409,6 +411,7 @@ struct Checkout {
     branch: Option<String>,
     locked: bool,
     prunable: bool,
+    bare: bool,
 }
 
 fn worktrees(path: &Path) -> Result<Vec<Checkout>> {
@@ -432,7 +435,8 @@ fn worktrees(path: &Path) -> Result<Vec<Checkout>> {
                 "branch" if value.starts_with(HEADS) => entry.branch = Some(value.to_owned()),
                 "locked" => entry.locked = true,
                 "prunable" => entry.prunable = true,
-                "detached" | "bare" => {}
+                "bare" => entry.bare = true,
+                "detached" => {}
                 _ => bail!("unrecognized worktree record field {key:?}"),
             }
         }
@@ -698,7 +702,7 @@ impl Repo {
                 item.reasons.insert(Reason::GitOperationInProgress);
             }
         }
-        inspect_status(&path, &mut item.reasons)?;
+        inspect_status(&path, item.scratch, &mut item.reasons)?;
 
         // Walking every file is the costliest check, so it runs last and only
         // for a scratch checkout nothing else keeps.
@@ -711,6 +715,10 @@ impl Repo {
                     item.age_days = Some(days(now, modified));
                     item.reasons.insert(Reason::ScratchActive);
                     item.detail = Some(format!("modified {entry:?}"));
+                }
+                Activity::Repository(directory) => {
+                    item.reasons.insert(Reason::UnknownIgnoredFiles);
+                    item.detail = Some(format!("{directory:?} holds a Git repository"));
                 }
                 Activity::Idle { bytes } => {
                     item.bytes = Some(bytes);
@@ -815,9 +823,15 @@ impl Repo {
     fn report(self, cwd: &Path, scratch: &Scratch, open: &OpenFiles) -> RepoReport {
         let now = SystemTime::now();
         let indexes: Vec<_> = (0..self.worktrees.len()).collect();
-        let worktrees = parallel(&indexes, |&index| {
+        let mut worktrees = parallel(&indexes, |&index| {
             self.check_worktree(index, cwd, now, scratch, open)
         });
+        if worktrees.iter().any(|item| item.reasons.is_empty()) {
+            let links = parallel(&self.worktrees, read_links);
+            for item in worktrees.iter_mut().filter(|item| item.reasons.is_empty()) {
+                guard_links(item, &self.worktrees, &links);
+            }
+        }
         let removable = worktrees
             .iter()
             .filter(|item| item.reasons.is_empty())
@@ -863,11 +877,13 @@ fn set_age(
 
 enum Activity {
     Recent(PathBuf, SystemTime),
+    Repository(PathBuf),
     Idle { bytes: u64 },
 }
 
-/// The first entry in a checkout modified after `since`, or else the disk
-/// blocks only this checkout holds. Symlinks are not followed.
+/// The first entry in a checkout modified after `since`, or a directory in
+/// it holding a repository of its own, or else the disk blocks only this
+/// checkout holds. Symlinks are not followed.
 fn idle_walk(path: &Path, since: SystemTime) -> Result<Activity> {
     let root = fs::symlink_metadata(path)?;
     if root.modified()? > since {
@@ -876,12 +892,20 @@ fn idle_walk(path: &Path, since: SystemTime) -> Result<Activity> {
     let mut bytes = root.blocks() * 512;
     let mut pending = vec![path.to_owned()];
     while let Some(directory) = pending.pop() {
-        for entry in fs::read_dir(directory)? {
+        let mut bare_markers = 0;
+        for entry in fs::read_dir(&directory)? {
             let entry = entry?;
             let metadata = entry.metadata()?;
             let modified = metadata.modified()?;
             if modified > since {
                 return Ok(Activity::Recent(entry.path(), modified));
+            }
+            // The checkout's own `.git` is the file at its top.
+            match entry.file_name().to_str() {
+                Some(".git") if directory != path => return Ok(Activity::Repository(directory)),
+                Some("HEAD") if metadata.is_file() => bare_markers += 1,
+                Some("objects" | "refs") if metadata.is_dir() => bare_markers += 1,
+                _ => {}
             }
             if metadata.is_dir() {
                 pending.push(entry.path());
@@ -891,11 +915,75 @@ fn idle_walk(path: &Path, since: SystemTime) -> Result<Activity> {
                 bytes += metadata.blocks() * 512;
             }
         }
+        if bare_markers == 3 {
+            return Ok(Activity::Repository(directory));
+        }
     }
     Ok(Activity::Idle { bytes })
 }
 
-fn inspect_status(path: &Path, reasons: &mut BTreeSet<Reason>) -> Result<()> {
+/// Where a checkout's untracked and ignored symlinks resolve. Git lists a
+/// wholly untracked or ignored directory once, so no directory is walked.
+fn read_links(checkout: &Checkout) -> Result<Vec<PathBuf>> {
+    if checkout.bare || !checkout.path.try_exists()? {
+        return Ok(Vec::new());
+    }
+    let listed = read_git(
+        &checkout.path,
+        &["ls-files", "-z", "--others", "--directory"],
+    )?;
+    let mut targets = Vec::new();
+    // A trailing slash marks a real directory; Git lists a symlink as a file.
+    for name in listed
+        .split_terminator('\0')
+        .filter(|name| !name.ends_with('/'))
+    {
+        let entry = checkout.path.join(name);
+        let link = match fs::read_link(&entry) {
+            Ok(link) => link,
+            // Not a symlink, or deleted since Git listed it.
+            Err(error) if matches!(error.kind(), ErrorKind::InvalidInput | ErrorKind::NotFound) => {
+                continue
+            }
+            Err(error) => return Err(error).with_context(|| format!("reading link {entry:?}")),
+        };
+        let parent = entry.parent().context("symlink has no parent")?;
+        match parent.join(link).canonicalize() {
+            Ok(target) => targets.push(target),
+            // A dangling link has nothing left to break.
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error).with_context(|| format!("resolving link {entry:?}")),
+        }
+    }
+    Ok(targets)
+}
+
+/// Keeps a checkout any other checkout links into. A holder the plan would
+/// also remove still counts: its own removal can fail the recheck, and its
+/// link would then point at nothing.
+fn guard_links(item: &mut Worktree, checkouts: &[Checkout], links: &[Result<Vec<PathBuf>>]) {
+    for (holder, targets) in checkouts.iter().zip(links) {
+        if holder.path == item.path {
+            continue;
+        }
+        match targets {
+            Ok(targets) => {
+                if let Some(target) = targets.iter().find(|target| target.starts_with(&item.path)) {
+                    item.reasons.insert(Reason::SymlinkTarget);
+                    item.detail = Some(format!("{:?} links to {target:?}", holder.path));
+                    return;
+                }
+            }
+            Err(error) => {
+                item.reasons.insert(Reason::CheckFailed);
+                item.detail = Some(format!("reading symlinks in {:?}: {error:#}", holder.path));
+                return;
+            }
+        }
+    }
+}
+
+fn inspect_status(path: &Path, scratch: bool, reasons: &mut BTreeSet<Reason>) -> Result<()> {
     let tracked = read_git(path, &["ls-files", "-v", "--stage", "-z"])?;
     let mut index = BTreeSet::new();
     for line in tracked.split_terminator('\0') {
@@ -939,6 +1027,9 @@ fn inspect_status(path: &Path, reasons: &mut BTreeSet<Reason>) -> Result<()> {
             "?? " => {
                 reasons.insert(Reason::UntrackedFiles);
             }
+            // A scratch session owns its ignored files; the idle walk that
+            // follows proves them untouched and free of repositories.
+            "!! " if scratch => {}
             "!! " if build_output(name, &index) => {
                 outputs.push(name);
             }
@@ -1169,6 +1260,7 @@ impl Inventory {
         let cwd = std::env::current_dir()?.canonicalize()?;
         let mut result = PruneResult::default();
         for report in &self.repos {
+            let mut scratch_removed = false;
             for item in report
                 .worktrees
                 .iter()
@@ -1177,7 +1269,16 @@ impl Inventory {
                 let outcome = report.remove_worktree(item, &cwd, scratch);
                 if result.record(report, item.path.to_string_lossy().into_owned(), outcome) {
                     result.removed_worktrees += 1;
+                    scratch_removed |= item.scratch;
                 }
+            }
+            if scratch_removed {
+                let outcome = git(&report.path)
+                    .args(["worktree", "prune"])
+                    .output()
+                    .map_err(anyhow::Error::from)
+                    .and_then(git_removal);
+                result.record(report, "git worktree prune".to_owned(), outcome);
             }
             for item in report
                 .branches
@@ -1227,14 +1328,20 @@ impl RepoReport {
         {
             live.reasons.insert(Reason::ChangedSincePlan);
         }
+        if live.reasons.is_empty() {
+            let links = parallel(&repo.worktrees, read_links);
+            guard_links(&mut live, &repo.worktrees, &links);
+        }
         if !live.reasons.is_empty() {
             return Ok((live.reasons, live.detail));
         }
-        let output = git(&repo.primary)
-            .args(["worktree", "remove", "--"])
-            .arg(&live.path)
-            .output()?;
-        git_removal(output)
+        let mut remove = git(&repo.primary);
+        remove.args(["worktree", "remove"]);
+        // Forced, so the recheck above is the only gate a scratch removal passes.
+        if live.scratch {
+            remove.arg("--force");
+        }
+        git_removal(remove.arg("--").arg(&live.path).output()?)
     }
 
     fn remove_branch(&self, planned: &Branch) -> Outcome {

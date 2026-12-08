@@ -625,6 +625,122 @@ fn idle_scratch_worktree_with_an_unpushed_commit_is_kept() {
     assert!(tree.is_dir());
 }
 
+/// Ignore in every checkout the build output a web app leaves behind.
+fn ignore_web_output(fixture: &Fixture) {
+    fs::write(
+        fixture.primary.join(".git/info/exclude"),
+        b"/.astro/\n/dist/\n/output/\n/.plus-ultra-data/\nnode_modules\n",
+    )
+    .unwrap();
+}
+
+/// Ignored files a dev server and build leave, none of them recognized as
+/// build output of a tracked manifest.
+fn leave_web_output(tree: &Path) {
+    for dir in [".astro", "dist", "output", ".plus-ultra-data"] {
+        fs::create_dir(tree.join(dir)).unwrap();
+    }
+    fs::write(tree.join(".astro/types.d.ts"), b"generated").unwrap();
+    fs::write(tree.join("dist/index.html"), b"built").unwrap();
+    fs::write(tree.join("output/report.json"), b"{}").unwrap();
+    fs::write(tree.join(".plus-ultra-data/platform.json"), b"{}").unwrap();
+    fs::write(tree.join(".env"), b"LOCAL=1").unwrap();
+}
+
+#[test]
+fn idle_scratch_worktree_with_only_ignored_output_is_removed() {
+    let fixture = Fixture::new();
+    ignore_web_output(&fixture);
+    let tree = fixture.scratch_worktree("built");
+    leave_web_output(&tree);
+    // An ignored folder may still hold another repository's unpushed work.
+    let nested = fixture.scratch_worktree("nested");
+    leave_web_output(&nested);
+    fixture.git(&nested.join("dist"), &["init", "-qb", "main"]);
+    fixture.idle(&tree, TWO_DAYS);
+    fixture.idle(&nested, TWO_DAYS);
+
+    let item = fixture.worktree_item(&tree);
+    assert_eq!(item["reasons"], serde_json::json!([]), "{item}");
+    let item = fixture.worktree_item(&nested);
+    assert_reason(&item["reasons"], "unknown_ignored_files");
+    assert!(item["detail"].as_str().unwrap().contains("dist"), "{item}");
+    fixture.command("plan", false);
+    let result = fixture.command("prune", true);
+    assert_eq!(result["removed_worktrees"], 1, "{result}");
+    assert_eq!(result["skipped"], serde_json::json!([]), "{result}");
+    assert!(!tree.exists());
+    assert!(nested.join("dist/.git").is_dir());
+    let listed = fixture.git(&fixture.primary, &["worktree", "list", "--porcelain"]);
+    assert!(!listed.contains(tree.to_str().unwrap()), "{listed}");
+}
+
+#[test]
+fn ignored_output_still_keeps_a_worktree_outside_scratch_roots() {
+    let fixture = Fixture::new();
+    ignore_web_output(&fixture);
+    // A scratch root is configured, but this checkout sits outside it.
+    fixture.scratch_worktree("unrelated");
+    let tree = fixture.worktree("built", "built");
+    leave_web_output(&tree);
+    fixture.idle(&tree, Duration::from_secs(8 * 24 * 60 * 60));
+    let item = fixture.worktree_item(&tree);
+    assert_eq!(item["scratch"], false);
+    assert_eq!(
+        item["reasons"],
+        serde_json::json!(["unknown_ignored_files"]),
+        "{item}"
+    );
+    fixture.command("plan", false);
+    assert_eq!(fixture.command("prune", true)["removed_worktrees"], 0);
+    assert!(tree.join("dist/index.html").exists());
+}
+
+#[test]
+fn idle_scratch_worktree_another_checkout_links_into_is_kept() {
+    let fixture = Fixture::new();
+    ignore_web_output(&fixture);
+    let offering = fixture.scratch_worktree("offering");
+    fs::create_dir_all(offering.join("node_modules/astro")).unwrap();
+    fs::write(offering.join("node_modules/astro/index.js"), b"module").unwrap();
+    fixture.idle(&offering, TWO_DAYS);
+    // An active session reuses the idle checkout's dependencies.
+    let parity = fixture.scratch_worktree("parity");
+    std::os::unix::fs::symlink("../offering/node_modules", parity.join("node_modules")).unwrap();
+
+    assert_reason(&fixture.reasons(&parity), "scratch_active");
+    let item = fixture.worktree_item(&offering);
+    assert_eq!(
+        item["reasons"],
+        serde_json::json!(["symlink_target"]),
+        "{item}"
+    );
+    assert!(
+        item["detail"].as_str().unwrap().contains("parity"),
+        "{item}"
+    );
+    fixture.command("plan", false);
+    assert_eq!(fixture.command("prune", true)["removed_worktrees"], 0);
+    assert!(parity.join("node_modules/astro/index.js").exists());
+}
+
+#[test]
+fn idle_scratch_worktree_with_an_untracked_file_is_kept() {
+    let fixture = Fixture::new();
+    ignore_web_output(&fixture);
+    let tree = fixture.scratch_worktree("notes");
+    leave_web_output(&tree);
+    fs::write(tree.join("notes.md"), b"findings nobody committed").unwrap();
+    fixture.idle(&tree, TWO_DAYS);
+    assert_eq!(
+        fixture.reasons(&tree),
+        serde_json::json!(["untracked_files"])
+    );
+    fixture.command("plan", false);
+    assert_eq!(fixture.command("prune", true)["removed_worktrees"], 0);
+    assert!(tree.join("notes.md").exists());
+}
+
 #[test]
 fn idle_scratch_worktree_a_process_works_in_is_kept() {
     let fixture = Fixture::new();
