@@ -24,10 +24,147 @@
 //! runs strictly BEFORE any grant logic, so it is fail-closed and cannot be
 //! relaxed by a capability grant.
 
+use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::core::rules::Rule;
+
+/// `claude-*` entries in a temp root belong to a running or resumable agent
+/// session; no cleanup removes them.
+pub fn is_agent_session(name: &str) -> bool {
+    name.get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("claude-"))
+}
+
+/// Names that mark an entry no cleanup may delete: agent sessions, credentials,
+/// databases, model weights, locks and sockets. Non-UTF-8 names count as
+/// protected because they cannot be judged.
+pub fn protected_name(name: &OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return true;
+    };
+    let name = name.to_ascii_lowercase();
+    if is_agent_session(&name)
+        || matches!(
+            name.as_str(),
+            ".env"
+                | ".ssh"
+                | ".gnupg"
+                | ".aws"
+                | ".kube"
+                | ".netrc"
+                | ".npmrc"
+                | ".pypirc"
+                | "auth.json"
+                | "kubeconfig"
+                | "id_rsa"
+                | "id_dsa"
+                | "id_ecdsa"
+                | "current"
+        )
+        || name.starts_with(".env.")
+        || name.starts_with("manifest-")
+        || is_database_file(Path::new(&name))
+    {
+        return true;
+    }
+    name.split(|ch: char| !ch.is_ascii_alphanumeric())
+        .any(|part| {
+            matches!(
+                part,
+                "model"
+                    | "models"
+                    | "weights"
+                    | "checkpoints"
+                    | "safetensors"
+                    | "gguf"
+                    | "ggml"
+                    | "onnx"
+                    | "pt"
+                    | "pth"
+                    | "ckpt"
+                    | "tflite"
+                    | "mlmodel"
+                    | "mlmodelc"
+                    | "mlpackage"
+                    | "h5"
+                    | "hdf5"
+                    | "huggingface"
+                    | "ollama"
+                    | "blobs"
+                    | "db"
+                    | "database"
+                    | "databases"
+                    | "sqlite"
+                    | "sqlite3"
+                    | "db3"
+                    | "duckdb"
+                    | "mdb"
+                    | "lmdb"
+                    | "leveldb"
+                    | "rocksdb"
+                    | "ldb"
+                    | "wal"
+                    | "shm"
+                    | "rdb"
+                    | "aof"
+                    | "indexeddb"
+                    | "credentials"
+                    | "credential"
+                    | "secrets"
+                    | "secret"
+                    | "token"
+                    | "tokens"
+                    | "password"
+                    | "passwd"
+                    | "keychain"
+                    | "keychain2"
+                    | "pem"
+                    | "key"
+                    | "p12"
+                    | "pfx"
+                    | "keystore"
+                    | "kdbx"
+                    | "ed25519"
+                    | "pid"
+                    | "lock"
+                    | "lockfile"
+                    | "sock"
+                    | "socket"
+                    | "fifo"
+                    | "ipc"
+                    | "sem"
+            )
+        })
+}
+
+/// How much of a file [`protected_content`] needs to see.
+pub const CONTENT_SNIFF_BYTES: u64 = 8192;
+
+/// Does this file prefix reveal a database, model, or credential export hiding
+/// behind a harmless name? `prefix` is the first [`CONTENT_SNIFF_BYTES`].
+pub fn protected_content(prefix: &[u8]) -> bool {
+    if prefix.starts_with(SQLITE_MAGIC) || prefix.starts_with(b"GGUF") {
+        return true;
+    }
+    let text = String::from_utf8_lossy(prefix).to_ascii_lowercase();
+    [
+        "private key-----",
+        "\"api_key\"",
+        "\"access_token\"",
+        "\"refresh_token\"",
+        "\"client_secret\"",
+        "\"password\"",
+        "\"data_offsets\"",
+        "archive/data.pkl",
+        "aws_secret_access_key",
+        "openai_api_key=",
+        "anthropic_api_key=",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
+}
 
 /// Filename suffixes marking a file as a database / durable state store. Matched
 /// case-insensitively against the file name. Not exhaustive — paired with the

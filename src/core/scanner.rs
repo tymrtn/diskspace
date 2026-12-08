@@ -86,7 +86,8 @@ impl ScanBudget {
         }
     }
 
-    fn checkpoint(&self) -> Result<()> {
+    /// Charge one unit of work; fails once the deadline or work cap is hit.
+    pub(crate) fn checkpoint(&self) -> Result<()> {
         if self.is_exhausted()
             || self
                 .inner
@@ -117,6 +118,13 @@ impl ScanBudget {
                 .inner
                 .deadline
                 .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    /// The wall-clock deadline (as opposed to the work cap) has passed.
+    pub fn deadline_passed(&self) -> bool {
+        self.inner
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
     }
 
     pub fn remaining_duration(&self) -> Option<StdDuration> {

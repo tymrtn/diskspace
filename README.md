@@ -57,6 +57,7 @@ diskspace undo                    # reverse the last reversible action
 diskspace receipt                 # show the actions ledger
 diskspace doctor --need 20G       # emergency one-shot recovery
 diskspace scan                    # sweep for big directories no rule covers (was `hunt`)
+diskspace sweep --json            # stream cache and temp items as NDJSON, safety verdict on each
 diskspace reclaim                 # jettison high-confidence weight NOW (no airlock)
 diskspace purge                   # permanently delete airlock contents
 diskspace status                  # show what's in the airlock
@@ -182,6 +183,31 @@ diskspace git prune --yes
 `git scan` inventories repositories recursively using local Git refs. `git plan` runs the same checks and saves the latest plan to `~/.diskspace/git-prune-plan.json`. Both accept repeatable `--root PATH` arguments and otherwise use `paths.code_roots` in `profile.toml`, falling back to existing `~/Code` and `~/Dropbox/Code` folders. Use `--json` for item-level decisions or `--quiet` for totals.
 
 `git prune` previews the saved plan. With `--yes`, it rechecks the planned worktrees and branch tips, then uses Git's regular worktree removal and `git branch -d`. A worktree needs seven days of inactivity, a reachable HEAD, and a clean checkout. Recognized ignored output directories must have a corresponding tracked project manifest. A squash match requires a gone upstream and the same tree as `main` or `origin/main`. Git's branch deletion check still applies to squash matches.
+
+### 12. Streaming sweep for agents
+
+```bash
+diskspace sweep --json                         # ~/Library/Caches and /private/tmp
+diskspace sweep ~/.cache /var/tmp --json       # any roots you name
+diskspace sweep --json --clean                 # preview removing the safe items
+diskspace sweep --json --clean --yes           # recheck each one, then remove it
+```
+
+`sweep` measures each item directly under its roots and prints it the moment it is measured, largest known first, so an agent can act on early results while the walk continues. With `--json`, every line is one JSON object with a `type`:
+
+```json
+{"type":"finding","path":"/private/tmp/build-cache","bytes":618119168,"kind":"tmp","age_seconds":864000,"safety":"safe","safe":true,"reason":"temporary item unused for 10 days","complete":true,"files":4210}
+{"type":"summary","schema":1,"complete":true,"stopped_by":null,"reason":"measured all 1575 item(s)","change_feed":"fsevents","findings":1575,"dirs_read":1783,"dirs_reused":190785,"elapsed_ms":9557}
+```
+
+- `bytes` counts allocated blocks, not apparent size.
+- `kind` is `cache`, `tmp`, `worktree` (a Git checkout found under a root) or `other`. Git branches stay with `diskspace git scan`.
+- `safety` is `safe`, `review` or `keep`, and `reason` says why. `keep` covers active agent sessions (`claude-*`), databases, model weights, credentials, sockets, items owned by another user, and anything that is or contains a mounted volume (the walk never enters one). Anything used or changed in the last three days is `review`.
+- The `summary` line is always last. When the time or entry budget (`--max-seconds`, `--max-entries`) stops the walk, it says `"complete": false`, names the budget in `stopped_by` and `reason`, and lists the unfinished items. An item cut short is never `safe`.
+
+Each run stores per-directory results in `~/.diskspace/sweep-cache.json`. The next run reads only directories whose modification time changed or that FSEvents reported (on macOS), and rereads everything at least once a day. `--fresh` ignores the cache.
+
+`--clean` previews by default. With `--yes`, each safe item is checked again just before removal: same inode, a fresh walk that ignores the cache and reads the first 8 KiB of every file (a private key or a SQLite or GGUF header means `keep`), still `safe`, and no open handles or working directories inside (via `lsof`). Removals bypass the airlock and are written to the receipts ledger. Removal is macOS-only for now.
 
 ## Personalization
 

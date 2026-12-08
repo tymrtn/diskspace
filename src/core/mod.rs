@@ -17,6 +17,7 @@ pub mod rules;
 pub mod safety;
 pub mod scanner;
 pub mod series;
+pub mod sweep;
 // The growth arithmetic is fed by FSEvents, which only macOS has.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub mod velocity;

@@ -20,6 +20,7 @@ pub mod scan;
 pub mod selfcheck;
 pub mod status;
 pub mod stow;
+pub mod sweep;
 #[cfg(target_os = "macos")]
 pub mod tmp_cleanup;
 pub mod top;

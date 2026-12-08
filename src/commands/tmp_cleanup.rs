@@ -13,6 +13,9 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
+use crate::core::safety::{
+    self, is_agent_session as is_claude_session, protected_name as protected,
+};
 use crate::output::{format_bytes, Context};
 
 const DAY: i64 = 86_400;
@@ -31,10 +34,10 @@ extern "C" {
     fn setiopolicy_np(iotype: c_int, scope: c_int, policy: c_int) -> c_int;
 }
 
-struct NoAtime(c_int);
+pub(crate) struct NoAtime(c_int);
 
 impl NoAtime {
-    fn enter() -> Result<Self> {
+    pub(crate) fn enter() -> Result<Self> {
         // SAFETY: these documented constants select only the calling thread.
         let prior = unsafe { getiopolicy_np(IOPOL_TYPE_VFS_ATIME_UPDATES, IOPOL_SCOPE_THREAD) };
         if prior == -1
@@ -61,9 +64,9 @@ impl Drop for NoAtime {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Deserialize, Serialize)]
-struct Identity {
-    device: u32,
-    inode: u64,
+pub(crate) struct Identity {
+    pub(crate) device: u32,
+    pub(crate) inode: u64,
 }
 
 impl From<&Stat> for Identity {
@@ -150,110 +153,6 @@ fn configured_roots() -> Result<Vec<PathBuf>> {
     Ok(roots)
 }
 
-fn is_claude_session(name: &str) -> bool {
-    name.get(..7)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("claude-"))
-}
-
-fn protected(name: &OsStr) -> bool {
-    let Some(name) = name.to_str() else {
-        return true;
-    };
-    let name = name.to_ascii_lowercase();
-    if is_claude_session(&name)
-        || matches!(
-            name.as_str(),
-            ".env"
-                | ".ssh"
-                | ".gnupg"
-                | ".aws"
-                | ".kube"
-                | ".netrc"
-                | ".npmrc"
-                | ".pypirc"
-                | "auth.json"
-                | "kubeconfig"
-                | "id_rsa"
-                | "id_dsa"
-                | "id_ecdsa"
-                | "current"
-        )
-        || name.starts_with(".env.")
-        || name.starts_with("manifest-")
-        || crate::core::safety::is_database_file(Path::new(&name))
-    {
-        return true;
-    }
-    name.split(|ch: char| !ch.is_ascii_alphanumeric())
-        .any(|part| {
-            matches!(
-                part,
-                "model"
-                    | "models"
-                    | "weights"
-                    | "checkpoints"
-                    | "safetensors"
-                    | "gguf"
-                    | "ggml"
-                    | "onnx"
-                    | "pt"
-                    | "pth"
-                    | "ckpt"
-                    | "tflite"
-                    | "mlmodel"
-                    | "mlmodelc"
-                    | "mlpackage"
-                    | "h5"
-                    | "hdf5"
-                    | "huggingface"
-                    | "ollama"
-                    | "blobs"
-                    | "db"
-                    | "database"
-                    | "databases"
-                    | "sqlite"
-                    | "sqlite3"
-                    | "db3"
-                    | "duckdb"
-                    | "mdb"
-                    | "lmdb"
-                    | "leveldb"
-                    | "rocksdb"
-                    | "ldb"
-                    | "wal"
-                    | "shm"
-                    | "rdb"
-                    | "aof"
-                    | "indexeddb"
-                    | "credentials"
-                    | "credential"
-                    | "secrets"
-                    | "secret"
-                    | "token"
-                    | "tokens"
-                    | "password"
-                    | "passwd"
-                    | "keychain"
-                    | "keychain2"
-                    | "pem"
-                    | "key"
-                    | "p12"
-                    | "pfx"
-                    | "keystore"
-                    | "kdbx"
-                    | "ed25519"
-                    | "pid"
-                    | "lock"
-                    | "lockfile"
-                    | "sock"
-                    | "socket"
-                    | "fifo"
-                    | "ipc"
-                    | "sem"
-            )
-        })
-}
-
 fn open_dir(parent: impl std::os::fd::AsFd, name: &OsStr) -> rustix::io::Result<OwnedFd> {
     fs::openat(
         parent,
@@ -295,36 +194,18 @@ fn protected_content(parent: &OwnedFd, name: &OsStr, id: Identity) -> bool {
     }
     let mut prefix = Vec::new();
     if stdfs::File::from(fd)
-        .take(8192)
+        .take(safety::CONTENT_SNIFF_BYTES)
         .read_to_end(&mut prefix)
         .is_err()
     {
         return true;
     }
-    if prefix.starts_with(b"SQLite format 3\0") || prefix.starts_with(b"GGUF") {
-        return true;
-    }
-    // Content signatures cover the common cases where temporary filenames
-    // conceal a database, model, or credential export.
-    let text = String::from_utf8_lossy(&prefix).to_ascii_lowercase();
-    [
-        "private key-----",
-        "\"api_key\"",
-        "\"access_token\"",
-        "\"refresh_token\"",
-        "\"client_secret\"",
-        "\"password\"",
-        "\"data_offsets\"",
-        "archive/data.pkl",
-        "aws_secret_access_key",
-        "openai_api_key=",
-        "anthropic_api_key=",
-    ]
-    .iter()
-    .any(|marker| text.contains(marker))
+    safety::protected_content(&prefix)
 }
 
-fn handles() -> Result<HashSet<Identity>> {
+/// Identities of every file any process holds open, plus every working
+/// directory. Fails rather than returning a partial answer.
+pub(crate) fn handles() -> Result<HashSet<Identity>> {
     let output = Command::new(LSOF)
         .args(["-nP", "-S2", "-F0fDi"])
         .output()

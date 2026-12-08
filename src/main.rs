@@ -181,6 +181,26 @@ enum Commands {
         #[arg(long, default_value = "airlock")]
         mode: String,
     },
+    /// Stream every item under the cache and temp roots as it is measured
+    /// (NDJSON with --json), reusing the last run's per-directory results.
+    /// --clean previews removing the safe items; --clean --yes rechecks each
+    /// one from disk and removes it.
+    Sweep {
+        /// Roots to sweep (default: ~/Library/Caches and /private/tmp on macOS)
+        roots: Vec<PathBuf>,
+        /// Stop after this many seconds and report what was not measured
+        #[arg(long, default_value = "600")]
+        max_seconds: u64,
+        /// Stop after visiting this many files and folders
+        #[arg(long, default_value = "20000000")]
+        max_entries: u64,
+        /// Ignore cached results and read every directory again
+        #[arg(long)]
+        fresh: bool,
+        /// Preview removing the safe items; with --yes, recheck and remove them
+        #[arg(long)]
+        clean: bool,
+    },
     /// Inventory and prune stale local Git worktrees and branches
     Git {
         #[command(subcommand)]
@@ -460,6 +480,22 @@ fn main() -> Result<()> {
             commands::doctor::run(need, min_free, grant_ref, &ctx)
         }
         Some(Commands::Plan { need, mode }) => commands::plan::run(&need, &mode, &ctx),
+        Some(Commands::Sweep {
+            roots,
+            max_seconds,
+            max_entries,
+            fresh,
+            clean,
+        }) => commands::sweep::run(
+            commands::sweep::Options {
+                roots,
+                max_seconds,
+                max_entries,
+                fresh,
+                clean,
+            },
+            &ctx,
+        ),
         Some(Commands::Git { action }) => match action {
             GitAction::Scan { roots } => commands::git_prune::scan(roots, false, &ctx),
             GitAction::Plan { roots } => commands::git_prune::scan(roots, true, &ctx),

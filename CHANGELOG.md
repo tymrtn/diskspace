@@ -24,6 +24,17 @@ All notable changes to `diskspace` are recorded here. Dates are `YYYY-MM-DD`.
 
 ### Added
 
+- **`diskspace sweep`**: a streaming, incremental scan of `~/Library/Caches`
+  and `/private/tmp` (or any roots given) for agents. With `--json` it prints
+  one NDJSON `finding` per item as soon as that item is measured, then a final
+  `summary` line (`schema: 1`). Each finding carries `path`, allocated
+  `bytes`, `kind`, `age_seconds`, `safety` (`safe|review|keep`), `safe` and a
+  `reason`. Per-directory results persist in `~/.diskspace/sweep-cache.json`,
+  so later runs reread only directories that FSEvents reported or whose mtime
+  changed. A time or entry budget stop is reported as `complete: false` with
+  `stopped_by` and the unfinished items, and nothing cut short is ever `safe`.
+  `--clean` previews; `--clean --yes` rechecks each item from disk (inode, a
+  fresh walk that reads file headers, open handles) right before removing it.
 - **`diskspace grant keygen | issue | show`** — ed25519-signed capability tokens
   that bound an autonomous actor. These subcommands ship in **every** build (they
   are NOT gated behind the `actuation` feature): security comes from WHERE the
