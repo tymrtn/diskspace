@@ -5,9 +5,11 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use crate::core::git_prune::{Inventory, Reason};
-use crate::{output::Context, profile};
+use crate::core::git_prune::{Inventory, Progress, Reason, RepoReport, Scratch};
+use crate::output::{format_bytes, Context};
+use crate::profile::{self, Profile};
 
 const PLAN_VERSION: u32 = 1;
 
@@ -26,19 +28,25 @@ struct Totals {
     branches_flagged: usize,
     issues: usize,
     flag_reasons: BTreeMap<Reason, usize>,
+    scratch_worktrees_removable: usize,
+    scratch_bytes_removable: u64,
 }
 
 impl Totals {
-    fn new(inventory: &Inventory) -> Self {
+    fn new(repos: &[RepoReport], issues: usize) -> Self {
         let mut totals = Self {
-            repositories: inventory.repos.len(),
-            issues: inventory.issues.len(),
+            repositories: repos.len(),
+            issues,
             ..Self::default()
         };
-        for repo in &inventory.repos {
+        for repo in repos {
             for item in &repo.worktrees {
                 if item.reasons.is_empty() {
                     totals.worktrees_removable += 1;
+                    if item.scratch {
+                        totals.scratch_worktrees_removable += 1;
+                        totals.scratch_bytes_removable += item.bytes.unwrap_or_default();
+                    }
                 } else {
                     totals.worktrees_flagged += 1;
                 }
@@ -61,15 +69,28 @@ impl Totals {
     }
 }
 
-fn configured_roots(explicit: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
-    let home = profile::profile_path();
-    let home = home
+fn home() -> Result<PathBuf> {
+    Ok(profile::profile_path()
         .ancestors()
         .nth(2)
-        .context("could not find home directory")?;
+        .context("could not find home directory")?
+        .to_owned())
+}
+
+fn scratch_policy(profile: &Profile) -> Result<Scratch> {
+    Scratch::new(
+        &profile.paths.agent_scratch_roots,
+        Duration::from_secs(profile.preferences.agent_scratch_idle_hours * 60 * 60),
+        &home()?,
+    )
+    .context("reading paths.agent_scratch_roots")
+}
+
+fn configured_roots(explicit: Vec<PathBuf>, profile: &Profile) -> Result<Vec<PathBuf>> {
+    let home = home()?;
     let mut roots = explicit;
     if roots.is_empty() {
-        roots = profile::load()?.paths.code_roots;
+        roots = profile.paths.code_roots.clone();
         if roots.is_empty() {
             roots = [home.join("Code"), home.join("Dropbox/Code")]
                 .into_iter()
@@ -133,13 +154,20 @@ fn save_plan(path: &Path, plan: &Plan) -> Result<()> {
     result
 }
 
-fn print_inventory(inventory: &Inventory, saved: Option<&Path>, ctx: &Context) -> Result<()> {
-    let totals = Totals::new(inventory);
+fn print_inventory(
+    inventory: &Inventory,
+    saved: Option<&Path>,
+    elapsed: Option<Duration>,
+    ctx: &Context,
+) -> Result<()> {
+    let totals = Totals::new(&inventory.repos, inventory.issues.len());
+    let elapsed_seconds = elapsed.map(|elapsed| elapsed.as_secs_f64());
     if ctx.json {
         println!(
             "{}",
             serde_json::to_string(&serde_json::json!({
-                "inventory": inventory, "totals": totals, "saved_plan": saved, "dry_run": true
+                "event": "summary", "inventory": inventory, "totals": totals,
+                "saved_plan": saved, "dry_run": true, "elapsed_seconds": elapsed_seconds
             }))?
         );
         return Ok(());
@@ -166,10 +194,13 @@ fn print_inventory(inventory: &Inventory, saved: Option<&Path>, ctx: &Context) -
                 repo.path, repo.worktrees.len(), repo.branches.len(), gone, merged, squash);
             for item in &repo.worktrees {
                 println!(
-                    "  {} worktree {:?}{}",
+                    "  {} worktree {:?}{}{}{}",
                     decision(&item.reasons),
                     item.path,
-                    age(item.age_days)
+                    age(item.age_days),
+                    if item.scratch { ", agent scratch" } else { "" },
+                    item.bytes
+                        .map_or_else(String::new, |bytes| format!(", {}", format_bytes(bytes)))
                 );
                 if let Some(detail) = &item.detail {
                     println!("    {detail:?}");
@@ -208,6 +239,16 @@ fn print_inventory(inventory: &Inventory, saved: Option<&Path>, ctx: &Context) -
         totals.repositories, totals.worktrees_removable, totals.branches_removable,
         totals.worktrees_flagged, totals.branches_flagged, totals.issues,
     );
+    if totals.scratch_worktrees_removable > 0 {
+        println!(
+            "{} of the removable worktrees are idle agent scratch holding {}",
+            totals.scratch_worktrees_removable,
+            format_bytes(totals.scratch_bytes_removable)
+        );
+    }
+    if let Some(seconds) = elapsed_seconds {
+        println!("Checked in {seconds:.1}s");
+    }
     let mut reasons: Vec<_> = totals.flag_reasons.iter().collect();
     reasons.sort_by_key(|(reason, count)| (std::cmp::Reverse(**count), **reason));
     for (reason, count) in reasons {
@@ -235,8 +276,42 @@ fn decision(reasons: &std::collections::BTreeSet<Reason>) -> String {
     format!("FLAGGED ({})", reasons.join(", "))
 }
 
+/// With `--json`, one NDJSON record per milestone so an agent can act on a
+/// repository before the whole scan ends; the last record is the summary.
+fn stream(progress: Progress, started: Instant) -> Result<()> {
+    let elapsed_seconds = started.elapsed().as_secs_f64();
+    let record = match progress {
+        Progress::Discovered {
+            repositories,
+            worktrees,
+            branches,
+        } => serde_json::json!({
+            "event": "discovered", "repositories": repositories, "worktrees": worktrees,
+            "branches": branches, "elapsed_seconds": elapsed_seconds
+        }),
+        Progress::Repo(repo) => serde_json::json!({
+            "event": "repo", "repo": repo,
+            "totals": Totals::new(std::slice::from_ref(repo), 0),
+            "elapsed_seconds": elapsed_seconds
+        }),
+    };
+    println!("{}", serde_json::to_string(&record)?);
+    Ok(())
+}
+
 pub fn scan(roots: Vec<PathBuf>, save: bool, ctx: &Context) -> Result<()> {
-    let inventory = Inventory::scan(configured_roots(roots)?)?;
+    let started = Instant::now();
+    let profile = profile::load()?;
+    let scratch = scratch_policy(&profile)?;
+    let mut progress = |event: Progress| {
+        if ctx.json {
+            stream(event, started)
+        } else {
+            Ok(())
+        }
+    };
+    let roots = configured_roots(roots, &profile)?;
+    let inventory = Inventory::scan(roots, &scratch, &mut progress)?;
     if save {
         let path = plan_path();
         let plan = Plan {
@@ -244,9 +319,9 @@ pub fn scan(roots: Vec<PathBuf>, save: bool, ctx: &Context) -> Result<()> {
             inventory,
         };
         save_plan(&path, &plan).with_context(|| format!("saving Git prune plan at {path:?}"))?;
-        return print_inventory(&plan.inventory, Some(&path), ctx);
+        return print_inventory(&plan.inventory, Some(&path), Some(started.elapsed()), ctx);
     }
-    print_inventory(&inventory, None, ctx)
+    print_inventory(&inventory, None, Some(started.elapsed()), ctx)
 }
 
 pub fn prune(ctx: &Context) -> Result<()> {
@@ -259,9 +334,9 @@ pub fn prune(ctx: &Context) -> Result<()> {
         "unsupported Git prune plan version; run `diskspace git plan` again"
     );
     if !ctx.yes {
-        return print_inventory(&plan.inventory, None, ctx);
+        return print_inventory(&plan.inventory, None, None, ctx);
     }
-    let result = plan.inventory.apply()?;
+    let result = plan.inventory.apply(&scratch_policy(&profile::load()?)?)?;
     if ctx.json {
         println!("{}", serde_json::to_string(&result)?);
     } else {

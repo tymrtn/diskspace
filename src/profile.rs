@@ -29,11 +29,17 @@ pub struct Domain {
     pub last_active: Option<String>,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct PathPolicies {
     /// Roots scanned by `diskspace git` when no `--root` is given.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub code_roots: Vec<PathBuf>,
+    /// Globs (`~/` allowed) for folders that hold agent scratch checkouts.
+    /// `diskspace git` judges a worktree under one by idleness
+    /// (`preferences.agent_scratch_idle_hours`) instead of the seven-day rule.
+    /// An empty list turns the idle rule off.
+    #[serde(default = "default_agent_scratch_roots")]
+    pub agent_scratch_roots: Vec<String>,
     #[serde(default)]
     pub never_touch: Vec<String>,
     #[serde(default)]
@@ -68,10 +74,37 @@ pub struct Preferences {
     /// the recovery-class filter both exclude them.
     #[serde(default)]
     pub watch_autoreclaim: bool,
+    /// An agent scratch worktree is idle once nothing in it has been modified
+    /// for this many hours and no process has a file open under it.
+    #[serde(default = "default_agent_scratch_idle_hours")]
+    pub agent_scratch_idle_hours: u64,
 }
 
 fn default_pressure_threshold_gb() -> f32 {
     5.0
+}
+
+fn default_agent_scratch_roots() -> Vec<String> {
+    vec![
+        "/private/tmp/claude-*/**/scratchpad".to_owned(),
+        "~/.codex/worktrees".to_owned(),
+    ]
+}
+
+fn default_agent_scratch_idle_hours() -> u64 {
+    24
+}
+
+impl Default for PathPolicies {
+    fn default() -> Self {
+        Self {
+            code_roots: Vec::new(),
+            agent_scratch_roots: default_agent_scratch_roots(),
+            never_touch: Vec::new(),
+            always_safe: Vec::new(),
+            never_suggest: Vec::new(),
+        }
+    }
 }
 
 impl Default for Preferences {
@@ -83,6 +116,7 @@ impl Default for Preferences {
             disk_pressure_threshold_gb: 5.0,
             grant_path: None,
             watch_autoreclaim: false,
+            agent_scratch_idle_hours: default_agent_scratch_idle_hours(),
         }
     }
 }

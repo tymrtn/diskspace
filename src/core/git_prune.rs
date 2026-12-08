@@ -1,19 +1,38 @@
 //! Local Git inventory and conservative, rechecked removal.
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const STALE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const HEADS: &str = "refs/heads/";
 const MAIN: &str = "refs/heads/main";
 const ORIGIN: &str = "refs/remotes/origin/";
+/// Git checks wait on process spawns and disk, so a few more than the cores.
+const MAX_WORKERS: usize = 8;
+/// Dependency and build-output folders hold no repositories worth an
+/// inventory, and they are the bulk of a checkout's directories.
+const SKIP_DIRS: [&str; 9] = [
+    "node_modules",
+    "target",
+    "dist",
+    ".next",
+    ".nuxt",
+    ".build",
+    ".venv",
+    "venv",
+    "__pycache__",
+];
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -24,6 +43,8 @@ pub enum Reason {
     Locked,
     MissingWorktree,
     Recent,
+    ScratchActive,
+    OpenFiles,
     AgeUnknown,
     TrackedChanges,
     UntrackedFiles,
@@ -52,6 +73,8 @@ impl Reason {
             Self::Locked => "locked worktree",
             Self::MissingWorktree => "missing or prunable worktree",
             Self::Recent => "modified within seven days",
+            Self::ScratchActive => "agent scratch modified within the idle window",
+            Self::OpenFiles => "a process has files open in the worktree",
             Self::AgeUnknown => "activity age unavailable",
             Self::TrackedChanges => "tracked changes",
             Self::UntrackedFiles => "untracked files",
@@ -97,6 +120,13 @@ pub struct Worktree {
     pub reasons: BTreeSet<Reason>,
     pub detail: Option<String>,
     marker: Option<Identity>,
+    /// Under an agent scratch root, so judged by the idle rule.
+    #[serde(default)]
+    pub scratch: bool,
+    /// Disk blocks only this checkout holds (hard-linked files left out),
+    /// counted while proving a scratch worktree idle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -146,6 +176,142 @@ pub struct Skipped {
     pub item: String,
     pub reasons: BTreeSet<Reason>,
     pub detail: Option<String>,
+}
+
+/// Milestones of a scan, reported as they happen.
+pub enum Progress<'a> {
+    Discovered {
+        repositories: usize,
+        worktrees: usize,
+        branches: usize,
+    },
+    Repo(&'a RepoReport),
+}
+
+/// Where agent scratch checkouts live and how long one must sit untouched.
+pub struct Scratch {
+    roots: Vec<glob::Pattern>,
+    idle: Duration,
+}
+
+impl Scratch {
+    /// `roots` are globs over directories; `~/` expands to `home`.
+    pub fn new(roots: &[String], idle: Duration, home: &Path) -> Result<Self> {
+        let roots = roots
+            .iter()
+            .map(|root| {
+                let root = match root.strip_prefix("~/") {
+                    Some(relative) => home.join(relative),
+                    None => PathBuf::from(root),
+                };
+                let text = root.to_str().context("agent scratch root is not UTF-8")?;
+                ensure!(
+                    root.is_absolute(),
+                    "agent scratch root {text:?} is not absolute"
+                );
+                glob::Pattern::new(text.trim_end_matches('/'))
+                    .with_context(|| format!("agent scratch root {text:?}"))
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self { roots, idle })
+    }
+
+    fn contains(&self, path: &Path) -> bool {
+        let options = glob::MatchOptions {
+            require_literal_separator: true,
+            ..glob::MatchOptions::new()
+        };
+        path.ancestors().any(|ancestor| {
+            self.roots
+                .iter()
+                .any(|root| root.matches_path_with(ancestor, options))
+        })
+    }
+}
+
+/// Every file the user's processes hold open, listed on first need, so a
+/// scan with no idle scratch checkout never runs lsof.
+#[derive(Default)]
+struct OpenFiles(OnceLock<Result<Vec<(String, PathBuf)>>>);
+
+impl OpenFiles {
+    fn holder(&self, path: &Path) -> Result<Option<String>> {
+        // lsof escapes unusual bytes in names, which could hide a match.
+        let plain = |byte: u8| byte != b'\\' && (byte == b' ' || byte.is_ascii_graphic());
+        ensure!(
+            path.to_str().is_some_and(|text| text.bytes().all(plain)),
+            "lsof output cannot be matched against this path"
+        );
+        let listed = self.0.get_or_init(list_open_files);
+        let listed = listed.as_ref().map_err(|error| anyhow!("{error:#}"))?;
+        Ok(listed
+            .iter()
+            .find(|(_, open)| open.starts_with(path))
+            .map(|(pid, open)| format!("process {pid} has {open:?} open")))
+    }
+}
+
+fn list_open_files() -> Result<Vec<(String, PathBuf)>> {
+    // Agents run as this user; other users' processes are not readable anyway.
+    let output = Command::new("lsof")
+        .args(["-n", "-P", "-w", "-F", "pn", "-u"])
+        .arg(rustix::process::getuid().as_raw().to_string())
+        .stdin(Stdio::null())
+        .output()
+        .context("running lsof to find open files")?;
+    ensure!(
+        output.status.success(),
+        "lsof exited {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let mut files = Vec::new();
+    let mut pid = "";
+    for line in output.stdout.split(|byte| *byte == b'\n') {
+        match line.split_first() {
+            Some((b'p', rest)) => pid = std::str::from_utf8(rest)?,
+            Some((b'n', rest)) => {
+                files.push((pid.to_owned(), PathBuf::from(OsStr::from_bytes(rest))));
+            }
+            _ => {}
+        }
+    }
+    Ok(files)
+}
+
+/// Runs `task` over `items` on a bounded pool of threads, keeping input order.
+fn parallel<T: Sync, R: Send>(items: &[T], task: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let next = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |count| count.get())
+        .min(MAX_WORKERS)
+        .min(items.len());
+    let mut results: Vec<Option<R>> = std::iter::repeat_with(|| None).take(items.len()).collect();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(index) else {
+                            return done;
+                        };
+                        done.push((index, task(item)));
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            for (index, result) in handle.join().expect("Git check worker panicked") {
+                results[index] = Some(result);
+            }
+        }
+    });
+    results
+        .into_iter()
+        .map(|result| result.expect("every item was checked"))
+        .collect()
 }
 
 fn git(path: &Path) -> Command {
@@ -278,6 +444,8 @@ fn worktrees(path: &Path) -> Result<Vec<Checkout>> {
 
 struct Ref {
     tip: String,
+    /// Empty for refs to objects other than commits.
+    tree: Option<String>,
     upstream: Option<String>,
     committed: Option<SystemTime>,
 }
@@ -305,19 +473,21 @@ impl Repo {
             &primary,
             &[
                 "for-each-ref",
-                "--format=%(refname)%00%(objectname)%00%(upstream)%00%(committerdate:unix)",
+                "--format=%(refname)%00%(objectname)%00%(upstream)%00%(committerdate:unix)%00%(tree)",
             ],
         )?;
         for line in output.lines() {
             let fields: Vec<_> = line.split('\0').collect();
-            let [name, tip, upstream, committed] = fields.as_slice() else {
+            let [name, tip, upstream, committed, tree] = fields.as_slice() else {
                 bail!("invalid Git reference record");
             };
             ensure!(oid(tip), "invalid reference object ID");
+            ensure!(tree.is_empty() || oid(tree), "invalid reference tree ID");
             refs.insert(
                 (*name).to_owned(),
                 Ref {
                     tip: (*tip).to_owned(),
+                    tree: (!tree.is_empty()).then(|| (*tree).to_owned()),
                     upstream: (!upstream.is_empty()).then(|| (*upstream).to_owned()),
                     committed: committed
                         .parse()
@@ -368,16 +538,14 @@ impl Repo {
             .map(|reference| reference.tip.as_str())
     }
 
-    fn tree(&self, tip: &str) -> Result<String> {
-        Ok(read_git(
-            &self.primary,
-            &["rev-parse", "--verify", &format!("{tip}^{{tree}}")],
-        )?
-        .trim_end()
-        .to_owned())
-    }
-
-    fn check_worktree(&self, index: usize, cwd: &Path, now: SystemTime) -> Worktree {
+    fn check_worktree(
+        &self,
+        index: usize,
+        cwd: &Path,
+        now: SystemTime,
+        scratch: &Scratch,
+        open: &OpenFiles,
+    ) -> Worktree {
         let checkout = &self.worktrees[index];
         let mut item = Worktree {
             path: checkout.path.clone(),
@@ -387,6 +555,8 @@ impl Repo {
             reasons: BTreeSet::new(),
             detail: None,
             marker: None,
+            scratch: false,
+            bytes: None,
         };
         if index == 0 {
             item.reasons.insert(Reason::PrimaryCheckout);
@@ -402,14 +572,21 @@ impl Repo {
             item.reasons.insert(Reason::MissingWorktree);
             return item;
         }
-        if let Err(error) = self.inspect_worktree(&mut item, cwd, now) {
+        if let Err(error) = self.inspect_worktree(&mut item, cwd, now, scratch, open) {
             item.reasons.insert(Reason::CheckFailed);
             item.detail = Some(format!("{error:#}"));
         }
         item
     }
 
-    fn inspect_worktree(&self, item: &mut Worktree, cwd: &Path, now: SystemTime) -> Result<()> {
+    fn inspect_worktree(
+        &self,
+        item: &mut Worktree,
+        cwd: &Path,
+        now: SystemTime,
+        scratch: &Scratch,
+        open: &OpenFiles,
+    ) -> Result<()> {
         let path = item.path.canonicalize()?;
         if cwd.starts_with(&path) {
             item.reasons.insert(Reason::CurrentCheckout);
@@ -424,6 +601,12 @@ impl Repo {
             git_path(&path, "--git-common-dir", None)?.canonicalize()? == self.common,
             "worktree points to a different repository"
         );
+        item.scratch = scratch.contains(&path);
+        let (window, recent) = if item.scratch {
+            (scratch.idle, Reason::ScratchActive)
+        } else {
+            (STALE, Reason::Recent)
+        };
         let head_log = git_path(&path, "--git-path", Some("logs/HEAD"))?;
         set_age(
             &mut item.age_days,
@@ -434,6 +617,8 @@ impl Repo {
                 .ok()
                 .zip(marker.modified().ok())
                 .map(|(log, marker)| log.max(marker)),
+            window,
+            recent,
         );
 
         if !item.reasons.is_empty() {
@@ -513,7 +698,30 @@ impl Repo {
                 item.reasons.insert(Reason::GitOperationInProgress);
             }
         }
-        inspect_status(&path, &mut item.reasons)
+        inspect_status(&path, &mut item.reasons)?;
+
+        // Walking every file is the costliest check, so it runs last and only
+        // for a scratch checkout nothing else keeps.
+        if item.scratch && item.reasons.is_empty() {
+            let since = now
+                .checked_sub(scratch.idle)
+                .context("idle window reaches before the epoch")?;
+            match idle_walk(&path, since)? {
+                Activity::Recent(entry, modified) => {
+                    item.age_days = Some(days(now, modified));
+                    item.reasons.insert(Reason::ScratchActive);
+                    item.detail = Some(format!("modified {entry:?}"));
+                }
+                Activity::Idle { bytes } => {
+                    item.bytes = Some(bytes);
+                    if let Some(holder) = open.holder(&path)? {
+                        item.reasons.insert(Reason::OpenFiles);
+                        item.detail = Some(holder);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn check_branch(
@@ -551,7 +759,14 @@ impl Repo {
                     .committed
                     .map_or(updated, |commit| updated.max(commit))
             });
-        set_age(&mut item.age_days, &mut item.reasons, now, activity);
+        set_age(
+            &mut item.age_days,
+            &mut item.reasons,
+            now,
+            activity,
+            STALE,
+            Reason::Recent,
+        );
         if let Err(error) = self.inspect_branch(&mut item, reference) {
             item.reasons.insert(Reason::CheckFailed);
             item.detail = Some(format!("{error:#}"));
@@ -563,15 +778,11 @@ impl Repo {
         let upstream = self.upstream_tip(reference.upstream.as_deref());
         item.upstream_gone = reference.upstream.is_some() && upstream.is_none();
         if !item.merged_into_main && item.upstream_gone {
-            let tree = self.tree(&reference.tip)?;
-            for base in [MAIN, "refs/remotes/origin/main"] {
-                if let Some(base) = self.refs.get(base) {
-                    if self.tree(&base.tip)? == tree {
-                        item.squash_tree_match = true;
-                        break;
-                    }
-                }
-            }
+            let tree = reference.tree.as_deref().context("branch tip has no tree")?;
+            let matches = |base: &str| {
+                self.refs.get(base).and_then(|base| base.tree.as_deref()) == Some(tree)
+            };
+            item.squash_tree_match = matches(MAIN) || matches("refs/remotes/origin/main");
         }
         if !item.merged_into_main && !item.squash_tree_match {
             item.reasons.insert(Reason::Unmerged);
@@ -591,22 +802,27 @@ impl Repo {
         Ok(())
     }
 
-    fn report(self, cwd: &Path) -> RepoReport {
+    fn branch_refs(&self) -> Vec<(&String, &Ref)> {
+        self.refs
+            .iter()
+            .filter(|(name, _)| name.starts_with(HEADS))
+            .collect()
+    }
+
+    fn report(self, cwd: &Path, scratch: &Scratch, open: &OpenFiles) -> RepoReport {
         let now = SystemTime::now();
-        let worktrees: Vec<_> = (0..self.worktrees.len())
-            .map(|index| self.check_worktree(index, cwd, now))
-            .collect();
+        let indexes: Vec<_> = (0..self.worktrees.len()).collect();
+        let worktrees = parallel(&indexes, |&index| {
+            self.check_worktree(index, cwd, now, scratch, open)
+        });
         let removable = worktrees
             .iter()
             .filter(|item| item.reasons.is_empty())
             .map(|item| item.path.as_path())
             .collect();
-        let branches = self
-            .refs
-            .iter()
-            .filter(|(name, _)| name.starts_with(HEADS))
-            .map(|(name, reference)| self.check_branch(name, reference, &removable, now))
-            .collect();
+        let branches = parallel(&self.branch_refs(), |&(name, reference)| {
+            self.check_branch(name, reference, &removable, now)
+        });
         RepoReport {
             path: self.primary,
             common: self.common,
@@ -617,24 +833,63 @@ impl Repo {
     }
 }
 
+fn days(now: SystemTime, time: SystemTime) -> u64 {
+    now.duration_since(time).unwrap_or_default().as_secs() / (24 * 60 * 60)
+}
+
 fn set_age(
-    days: &mut Option<u64>,
+    age_days: &mut Option<u64>,
     reasons: &mut BTreeSet<Reason>,
     now: SystemTime,
     activity: Option<SystemTime>,
+    window: Duration,
+    recent: Reason,
 ) {
     match activity {
         Some(time) => {
-            let age = now.duration_since(time).unwrap_or_default();
-            *days = Some(age.as_secs() / (24 * 60 * 60));
-            if age < STALE {
-                reasons.insert(Reason::Recent);
+            *age_days = Some(days(now, time));
+            if now.duration_since(time).unwrap_or_default() < window {
+                reasons.insert(recent);
             }
         }
         None => {
             reasons.insert(Reason::AgeUnknown);
         }
     }
+}
+
+enum Activity {
+    Recent(PathBuf, SystemTime),
+    Idle { bytes: u64 },
+}
+
+/// The first entry in a checkout modified after `since`, or else the disk
+/// blocks only this checkout holds. Symlinks are not followed.
+fn idle_walk(path: &Path, since: SystemTime) -> Result<Activity> {
+    let root = fs::symlink_metadata(path)?;
+    if root.modified()? > since {
+        return Ok(Activity::Recent(path.to_owned(), root.modified()?));
+    }
+    let mut bytes = root.blocks() * 512;
+    let mut pending = vec![path.to_owned()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let metadata = entry.metadata()?;
+            let modified = metadata.modified()?;
+            if modified > since {
+                return Ok(Activity::Recent(entry.path(), modified));
+            }
+            if metadata.is_dir() {
+                pending.push(entry.path());
+            }
+            // A hard-linked file (a pnpm store, say) outlives the checkout.
+            if metadata.is_dir() || metadata.nlink() == 1 {
+                bytes += metadata.blocks() * 512;
+            }
+        }
+    }
+    Ok(Activity::Idle { bytes })
 }
 
 fn inspect_status(path: &Path, reasons: &mut BTreeSet<Reason>) -> Result<()> {
@@ -672,6 +927,7 @@ fn inspect_status(path: &Path, reasons: &mut BTreeSet<Reason>) -> Result<()> {
             "--no-renames",
         ],
     )?;
+    let mut outputs = Vec::new();
     for line in status.split_terminator('\0') {
         let (status, name) = line
             .split_at_checked(3)
@@ -680,12 +936,24 @@ fn inspect_status(path: &Path, reasons: &mut BTreeSet<Reason>) -> Result<()> {
             "?? " => {
                 reasons.insert(Reason::UntrackedFiles);
             }
-            "!! " if ignored_build_output(path, name, &index)? => {}
+            "!! " if build_output(name, &index) => {
+                outputs.push(name);
+            }
             "!! " => {
                 reasons.insert(Reason::UnknownIgnoredFiles);
             }
             _ => {
                 reasons.insert(Reason::TrackedChanges);
+            }
+        }
+    }
+    // Searching build output for nested repositories reads every directory
+    // in it. A checkout already kept needs no second reason.
+    if reasons.is_empty() {
+        for name in outputs {
+            if !holds_no_repository(&path.join(name.trim_end_matches('/')))? {
+                reasons.insert(Reason::UnknownIgnoredFiles);
+                break;
             }
         }
     }
@@ -728,23 +996,26 @@ fn has_tracked_filter(path: &Path, index: &BTreeSet<&str>) -> Result<bool> {
         .any(|fields| !matches!(fields[2], "unspecified" | "unset" | "set")))
 }
 
-fn ignored_build_output(path: &Path, name: &str, index: &BTreeSet<&str>) -> Result<bool> {
-    // Matching mode lists a whole ignored directory with a trailing slash.
-    // Only known top-level output for a project with a tracked manifest qualifies.
+/// Whether an ignored name is build output of a project with a tracked
+/// manifest. Matching mode lists a whole ignored directory with a trailing
+/// slash, and only known top-level output qualifies.
+fn build_output(name: &str, index: &BTreeSet<&str>) -> bool {
     let manifest = match name {
         "target/" => "Cargo.toml",
         "node_modules/" | "dist/" | ".next/" | ".nuxt/" => "package.json",
         ".build/" => "Package.swift",
-        _ => return Ok(false),
+        _ => return false,
     };
-    if !index.contains(manifest) {
-        return Ok(false);
-    }
-    if !fs::symlink_metadata(path.join(name.trim_end_matches('/')))?.is_dir() {
+    index.contains(manifest)
+}
+
+/// Whether ignored build output is a real directory with no checkout inside.
+fn holds_no_repository(output: &Path) -> Result<bool> {
+    if !fs::symlink_metadata(output)?.is_dir() {
         return Ok(false);
     }
     // An ignored output directory can still contain an independent checkout.
-    let mut pending = vec![path.join(name)];
+    let mut pending = vec![output.to_owned()];
     while let Some(directory) = pending.pop() {
         let mut bare_markers = 0;
         for entry in fs::read_dir(directory)? {
@@ -775,7 +1046,60 @@ impl Inventory {
         });
     }
 
-    pub fn scan(roots: Vec<PathBuf>) -> Result<Self> {
+    /// Directories under the roots holding a `.git` entry or the three marks
+    /// of a bare repository. The walk stops at bare repositories and at linked
+    /// checkouts (a `.git` file), whose repository lists them, and skips
+    /// dependency and build-output folders.
+    fn discover(&mut self) -> Vec<PathBuf> {
+        let found = Arc::new(Mutex::new(Vec::new()));
+        for root in self.roots.clone() {
+            let sink = Arc::clone(&found);
+            let walk = jwalk::WalkDir::new(&root)
+                .skip_hidden(false)
+                .follow_links(false)
+                .process_read_dir(move |_, directory, _, children| {
+                    let mut dot_git = None;
+                    let mut bare_markers = 0;
+                    for child in children.iter().flatten() {
+                        let kind = child.file_type();
+                        match child.file_name().to_str() {
+                            Some(".git") => dot_git = Some(kind.is_dir()),
+                            Some("HEAD") if kind.is_file() => bare_markers += 1,
+                            Some("refs" | "objects") if kind.is_dir() => bare_markers += 1,
+                            _ => {}
+                        }
+                    }
+                    let bare = bare_markers == 3 && dot_git.is_none();
+                    if bare || dot_git.is_some() {
+                        let mut found = sink.lock().expect("repository list lock");
+                        found.push(directory.to_owned());
+                    }
+                    let stop = bare || dot_git == Some(false);
+                    for child in children.iter_mut().flatten() {
+                        let name = child.file_name().to_str().unwrap_or_default();
+                        if stop || name == ".git" || SKIP_DIRS.contains(&name) {
+                            child.read_children_path = None;
+                        }
+                    }
+                });
+            for entry in walk {
+                if let Err(error) = entry {
+                    let path = error.path().map_or_else(|| root.clone(), Path::to_owned);
+                    self.issue(&path, error);
+                }
+            }
+        }
+        let mut found = std::mem::take(&mut *found.lock().expect("repository list lock"));
+        found.sort();
+        found.dedup();
+        found
+    }
+
+    pub fn scan(
+        roots: Vec<PathBuf>,
+        scratch: &Scratch,
+        progress: &mut dyn FnMut(Progress) -> Result<()>,
+    ) -> Result<Self> {
         read_git(Path::new("."), &["--version"]).context("starting Git")?;
         let mut inventory = Self::default();
         for root in roots {
@@ -788,79 +1112,57 @@ impl Inventory {
         inventory.roots.sort();
         inventory.roots.dedup();
         let cwd = std::env::current_dir()?.canonicalize()?;
-        let mut pending = inventory.roots.clone();
-        let mut roots_seen = BTreeSet::new();
-        let mut repositories_seen = BTreeSet::new();
-        while let Some(path) = pending.pop() {
-            if inventory.roots.contains(&path) && !roots_seen.insert(path.clone()) {
+        let mut repos = Vec::new();
+        let mut commons = BTreeSet::new();
+        // Checkouts a repository already read has listed need no Git call.
+        let mut listed = BTreeSet::new();
+        for path in inventory.discover() {
+            if listed.contains(&path) {
                 continue;
             }
-            let entries = match fs::read_dir(&path) {
-                Ok(entries) => entries,
-                Err(error) => {
-                    inventory.issue(&path, error);
-                    continue;
+            let result = (|| {
+                ensure!(path.to_str().is_some(), "repository path is not UTF-8");
+                let common = git_path(&path, "--git-common-dir", None)?.canonicalize()?;
+                if commons.contains(&common) {
+                    return Ok(None);
                 }
-            };
-            let mut dot_git = false;
-            let mut bare_markers = 0;
-            let mut directories = Vec::new();
-            for entry in entries {
-                let (entry, kind) =
-                    match entry.and_then(|entry| Ok((entry.path(), entry.file_type()?))) {
-                        Ok(entry) => entry,
-                        Err(error) => {
-                            inventory.issue(&path, error);
-                            continue;
-                        }
-                    };
-                match entry.file_name().and_then(|name| name.to_str()) {
-                    Some(".git") => {
-                        dot_git = true;
-                        continue;
-                    }
-                    Some("HEAD") if kind.is_file() => bare_markers += 1,
-                    Some("refs" | "objects") if kind.is_dir() => bare_markers += 1,
-                    _ => {}
+                let repo = Repo::read(&path, common.clone())?;
+                ensure!(
+                    repo.primary.to_str().is_some() && common.to_str().is_some(),
+                    "repository path is not UTF-8"
+                );
+                commons.insert(common);
+                Ok(Some(repo))
+            })();
+            match result {
+                Ok(Some(repo)) => {
+                    let checkouts = repo.worktrees.iter();
+                    listed.extend(checkouts.filter_map(|item| item.path.canonicalize().ok()));
+                    repos.push(repo);
                 }
-                if kind.is_dir() {
-                    directories.push(entry);
-                }
-            }
-            let bare = bare_markers == 3 && !dot_git;
-            if !bare {
-                pending.extend(directories);
-            }
-            if dot_git || bare {
-                let result = (|| {
-                    ensure!(path.to_str().is_some(), "repository path is not UTF-8");
-                    let common = git_path(&path, "--git-common-dir", None)?.canonicalize()?;
-                    if !repositories_seen.contains(&common) {
-                        let repo = Repo::read(&path, common.clone())?;
-                        ensure!(
-                            repo.primary.to_str().is_some() && common.to_str().is_some(),
-                            "repository path is not UTF-8"
-                        );
-                        inventory.repos.push(repo.report(&cwd));
-                        repositories_seen.insert(common);
-                    }
-                    Ok(())
-                })();
-                if let Err(error) = result as Result<()> {
-                    inventory.issue(&path, error);
-                }
+                Ok(None) => {}
+                Err(error) => inventory.issue(&path, error),
             }
         }
-        inventory
-            .repos
-            .sort_by(|first, second| first.path.cmp(&second.path));
+        repos.sort_by(|first, second| first.primary.cmp(&second.primary));
+        progress(Progress::Discovered {
+            repositories: repos.len(),
+            worktrees: repos.iter().map(|repo| repo.worktrees.len()).sum(),
+            branches: repos.iter().map(|repo| repo.branch_refs().len()).sum(),
+        })?;
+        let open = OpenFiles::default();
+        for repo in repos {
+            let report = repo.report(&cwd, scratch, &open);
+            progress(Progress::Repo(&report))?;
+            inventory.repos.push(report);
+        }
         inventory
             .issues
             .sort_by(|first, second| first.path.cmp(&second.path));
         Ok(inventory)
     }
 
-    pub fn apply(&self) -> Result<PruneResult> {
+    pub fn apply(&self, scratch: &Scratch) -> Result<PruneResult> {
         let cwd = std::env::current_dir()?.canonicalize()?;
         let mut result = PruneResult::default();
         for report in &self.repos {
@@ -869,7 +1171,7 @@ impl Inventory {
                 .iter()
                 .filter(|item| item.reasons.is_empty())
             {
-                let outcome = report.remove_worktree(item, &cwd);
+                let outcome = report.remove_worktree(item, &cwd, scratch);
                 if result.record(report, item.path.to_string_lossy().into_owned(), outcome) {
                     result.removed_worktrees += 1;
                 }
@@ -904,7 +1206,7 @@ impl RepoReport {
         Ok(repo)
     }
 
-    fn remove_worktree(&self, planned: &Worktree, cwd: &Path) -> Outcome {
+    fn remove_worktree(&self, planned: &Worktree, cwd: &Path, scratch: &Scratch) -> Outcome {
         let repo = self.recheck()?;
         let Some(index) = repo
             .worktrees
@@ -913,7 +1215,9 @@ impl RepoReport {
         else {
             return Ok((BTreeSet::from([Reason::ChangedSincePlan]), None));
         };
-        let mut live = repo.check_worktree(index, cwd, SystemTime::now());
+        // Open files are listed afresh for every removal.
+        let open = OpenFiles::default();
+        let mut live = repo.check_worktree(index, cwd, SystemTime::now(), scratch, &open);
         if live.head != planned.head
             || live.branch != planned.branch
             || live.marker != planned.marker
@@ -978,5 +1282,39 @@ impl PruneResult {
             detail,
         });
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scratch_roots_match_checkouts_at_any_depth_below_them() {
+        let roots = [
+            "/private/tmp/claude-*/**/scratchpad/".to_owned(),
+            "~/.codex/worktrees".to_owned(),
+        ];
+        let home = Path::new("/Users/u");
+        let scratch = Scratch::new(&roots, Duration::ZERO, home).unwrap();
+        for path in [
+            "/private/tmp/claude-501/-Users-u-Code-x/0f3a/scratchpad/wt",
+            "/private/tmp/claude-501/scratchpad/wt",
+            "/private/tmp/claude-501/p/s/scratchpad/wt/nested",
+            "/Users/u/.codex/worktrees/1a2b/repo",
+        ] {
+            assert!(scratch.contains(Path::new(path)), "{path}");
+        }
+        for path in [
+            "/private/tmp/claude-501/p/s/notes/wt",
+            "/private/tmp/other/p/scratchpad/wt",
+            "/private/tmp/claude-501/p/scratchpad-old/wt",
+            "/Users/u/Code/repo",
+            "/Users/u/.codex/sessions/1a2b",
+        ] {
+            assert!(!scratch.contains(Path::new(path)), "{path}");
+        }
+        let relative = ["tmp/*".to_owned()];
+        assert!(Scratch::new(&relative, Duration::ZERO, home).is_err());
     }
 }

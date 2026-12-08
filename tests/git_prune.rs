@@ -93,7 +93,12 @@ impl Fixture {
             .unwrap()
     }
 
+    /// The last JSON record a command printed: the summary for scans.
     fn command(&self, action: &str, yes: bool) -> Value {
+        self.records(action, yes).pop().expect("no JSON output")
+    }
+
+    fn records(&self, action: &str, yes: bool) -> Vec<Value> {
         let mut command = Command::new(env!("CARGO_BIN_EXE_diskspace"));
         command
             .env("HOME", &self.home)
@@ -112,7 +117,54 @@ impl Fixture {
             "{action}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        serde_json::from_slice(&output.stdout).unwrap()
+        records(&output.stdout)
+    }
+
+    /// A linked checkout under an agent scratch root named in this fixture's
+    /// profile, at main's tip so main already holds every commit.
+    fn scratch_worktree(&self, name: &str) -> PathBuf {
+        let data = self.home.join(".diskspace");
+        fs::create_dir_all(&data).unwrap();
+        let root = format!("{}/agent-*/**/scratchpad", self.root.display());
+        fs::write(
+            data.join("profile.toml"),
+            format!("[paths]\nagent_scratch_roots = [{root:?}]\n"),
+        )
+        .unwrap();
+        let path = self
+            .root
+            .join("agent-501/project/session/scratchpad")
+            .join(name);
+        self.git(
+            &self.primary,
+            &["worktree", "add", "-qb", name, path.to_str().unwrap()],
+        );
+        path
+    }
+
+    /// Backdate every entry in a checkout, its `.git` file and its HEAD log.
+    fn idle(&self, worktree: &Path, by: Duration) {
+        let mut pending = vec![worktree.to_owned()];
+        while let Some(path) = pending.pop() {
+            if path.is_dir() {
+                for entry in fs::read_dir(&path).unwrap() {
+                    pending.push(entry.unwrap().path());
+                }
+            }
+            set_modified(&path, by);
+        }
+        set_modified(&self.head_log(worktree), by);
+    }
+
+    fn worktree_item(&self, path: &Path) -> Value {
+        let scan = self.command("scan", false);
+        self.repo(&scan)["worktrees"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["path"] == path.to_str().unwrap())
+            .unwrap()
+            .clone()
     }
 
     fn worktree(&self, name: &str, path: &str) -> PathBuf {
@@ -170,14 +222,36 @@ impl Drop for Fixture {
     }
 }
 
+const HOUR: Duration = Duration::from_secs(60 * 60);
+const TWO_DAYS: Duration = Duration::from_secs(2 * 24 * 60 * 60);
+
 fn age(path: &Path) {
+    set_modified(path, Duration::from_secs(8 * 24 * 60 * 60));
+}
+
+fn set_modified(path: &Path, ago: Duration) {
     File::open(path)
         .unwrap()
-        .set_times(
-            FileTimes::new()
-                .set_modified(SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60)),
-        )
+        .set_times(FileTimes::new().set_modified(SystemTime::now() - ago))
         .unwrap();
+}
+
+fn records(stdout: &[u8]) -> Vec<Value> {
+    std::str::from_utf8(stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+/// Ends the child when the test ends, even on a failed assertion.
+struct Holder(std::process::Child);
+
+impl Drop for Holder {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 fn assert_reason(reasons: &Value, reason: &str) {
@@ -465,10 +539,103 @@ fn default_scan_uses_configured_code_roots() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let result = records(&output.stdout).pop().unwrap();
     assert_eq!(
         result["inventory"]["roots"][0],
         fixture.code.to_str().unwrap()
     );
     assert_eq!(result["totals"]["repositories"], 1);
+}
+
+#[test]
+fn json_streams_each_repository_before_the_summary() {
+    let fixture = Fixture::new();
+    let tree = fixture.worktree("feature", "feature");
+    let records = fixture.records("plan", false);
+    let events: Vec<_> = records.iter().map(|record| &record["event"]).collect();
+    assert_eq!(events, ["discovered", "repo", "summary"], "{records:?}");
+    assert_eq!(records[0]["repositories"], 1);
+    assert_eq!(records[0]["worktrees"], 2);
+    let repo = &records[1]["repo"];
+    assert_eq!(repo["path"], fixture.primary.to_str().unwrap());
+    let listed = repo["worktrees"].as_array().unwrap();
+    let path = tree.to_str().unwrap();
+    assert!(listed.iter().any(|item| item["path"] == path));
+    assert_eq!(records[1]["totals"]["repositories"], 1);
+    let summary = &records[2];
+    assert_eq!(&summary["inventory"]["repos"][0], repo);
+    assert!(summary["elapsed_seconds"].as_f64().unwrap() >= 0.0);
+    assert!(summary["saved_plan"].is_string());
+}
+
+#[test]
+fn idle_clean_scratch_worktree_is_removable_before_seven_days() {
+    let fixture = Fixture::new();
+    let tree = fixture.scratch_worktree("scratch");
+    fixture.idle(&tree, TWO_DAYS);
+    // The same idleness outside a scratch root still falls under the seven-day rule.
+    let ordinary = fixture.worktree("ordinary", "ordinary");
+    fixture.idle(&ordinary, TWO_DAYS);
+    assert_reason(&fixture.reasons(&ordinary), "recent");
+
+    let item = fixture.worktree_item(&tree);
+    assert_eq!(item["reasons"], serde_json::json!([]), "{item}");
+    assert_eq!(item["scratch"], true);
+    assert_eq!(item["age_days"], 2);
+    assert!(item["bytes"].as_u64().unwrap() > 0, "{item}");
+    let plan = fixture.command("plan", false);
+    assert_eq!(plan["totals"]["scratch_worktrees_removable"], 1, "{plan}");
+    assert_eq!(plan["totals"]["scratch_bytes_removable"], item["bytes"]);
+    let result = fixture.command("prune", true);
+    assert_eq!(result["removed_worktrees"], 1, "{result}");
+    assert!(!tree.exists() && ordinary.is_dir());
+}
+
+#[test]
+fn scratch_worktree_with_a_recent_file_is_kept() {
+    let fixture = Fixture::new();
+    let tree = fixture.scratch_worktree("scratch");
+    fixture.idle(&tree, TWO_DAYS);
+    set_modified(&tree.join("file"), HOUR);
+    let item = fixture.worktree_item(&tree);
+    assert_reason(&item["reasons"], "scratch_active");
+    assert!(item["detail"].as_str().unwrap().contains("file"), "{item}");
+    fixture.command("plan", false);
+    assert_eq!(fixture.command("prune", true)["removed_worktrees"], 0);
+    assert!(tree.join("file").exists());
+}
+
+#[test]
+fn idle_scratch_worktree_with_an_unpushed_commit_is_kept() {
+    let fixture = Fixture::new();
+    let tree = fixture.scratch_worktree("ahead");
+    fixture.git(&fixture.primary, &["remote", "add", "origin", "unused"]);
+    fixture.git(
+        &fixture.primary,
+        &["update-ref", "refs/remotes/origin/upstream", "main"],
+    );
+    fixture.git(&tree, &["branch", "--set-upstream-to", "origin/upstream"]);
+    fixture.commit_change(&tree);
+    fixture.idle(&tree, TWO_DAYS);
+    let reasons = fixture.reasons(&tree);
+    assert_reason(&reasons, "unpushed_commits");
+    assert_reason(&reasons, "no_reachable_copy");
+    fixture.command("plan", false);
+    assert_eq!(fixture.command("prune", true)["removed_worktrees"], 0);
+    assert!(tree.is_dir());
+}
+
+#[test]
+fn idle_scratch_worktree_a_process_works_in_is_kept() {
+    let fixture = Fixture::new();
+    let tree = fixture.scratch_worktree("busy");
+    fixture.idle(&tree, TWO_DAYS);
+    // spawn returns once the child has exec'd, so its working directory is set.
+    let mut sleep = Command::new("sleep");
+    let _holder = Holder(sleep.arg("600").current_dir(&tree).spawn().unwrap());
+    let item = fixture.worktree_item(&tree);
+    assert_reason(&item["reasons"], "open_files");
+    fixture.command("plan", false);
+    assert_eq!(fixture.command("prune", true)["removed_worktrees"], 0);
+    assert!(tree.is_dir());
 }
