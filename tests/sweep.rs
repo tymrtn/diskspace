@@ -109,7 +109,10 @@ fn sweep_streams_findings_reuses_its_cache_and_stops_honestly() {
         assert_eq!(line["kind"], "tmp");
     }
     let build = finding(&first, &root, "build");
-    assert!(build["bytes"].as_u64().unwrap() >= 40_000, "allocated bytes");
+    assert!(
+        build["bytes"].as_u64().unwrap() >= 40_000,
+        "allocated bytes"
+    );
     assert_eq!(build["safety"], "review", "just written, so maybe in use");
     assert_eq!(build["safe"], false);
     assert_eq!(finding(&first, &root, "claude-501")["safety"], "keep");

@@ -408,7 +408,10 @@ fn verify_tracked(
         .filter(|(path, _)| !state.pending.contains(*path))
         .filter_map(|(path, v)| {
             let sampled = v.last()?.at_unix;
-            let checked = state.verified.get(path).map_or(sampled, |&t| t.max(sampled));
+            let checked = state
+                .verified
+                .get(path)
+                .map_or(sampled, |&t| t.max(sampled));
             (now - checked >= VERIFY_AFTER_SECS).then(|| (checked, path.clone()))
         })
         .collect();
@@ -964,9 +967,13 @@ mod tests {
         let now = 10 * DAY;
         let mut state = GrowthState::default();
         for d in [&grown, &same, &fresh] {
-            state.samples.insert(d.clone(), vec![s(now - DAY, bytes(d))]);
+            state
+                .samples
+                .insert(d.clone(), vec![s(now - DAY, bytes(d))]);
         }
-        state.samples.insert(stale.clone(), vec![s(now - 2 * DAY, bytes(&stale))]);
+        state
+            .samples
+            .insert(stale.clone(), vec![s(now - 2 * DAY, bytes(&stale))]);
         state.verified.insert(fresh.clone(), now - 60);
         // Rewritten in place: no new entry, so the directory mtime is unchanged.
         for d in [&grown, &fresh, &stale] {
@@ -992,7 +999,9 @@ mod tests {
             1,
             "checked a minute ago, so not due yet"
         );
-        assert!(verify_tracked(&mut state, &cfg, &ScanBudget::for_work(1_000), now + 60).is_empty());
+        assert!(
+            verify_tracked(&mut state, &cfg, &ScanBudget::for_work(1_000), now + 60).is_empty()
+        );
         fs::remove_dir_all(&root).ok();
     }
 
@@ -1066,7 +1075,10 @@ mod tests {
         fs::write(a.join("1.bin"), vec![0u8; 4096]).unwrap();
         fs::write(b.join("1.bin"), vec![0u8; 4096]).unwrap();
         let out = tick_until(&|o| o.measured.contains(&b));
-        assert!(out.measured.contains(&b), "b's write never arrived: {out:?}");
+        assert!(
+            out.measured.contains(&b),
+            "b's write never arrived: {out:?}"
+        );
         // Drain any trailing journal entries for b before the real check.
         finished_tick();
 

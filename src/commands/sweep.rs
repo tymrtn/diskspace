@@ -209,20 +209,25 @@ fn change_feed(roots: &[PathBuf], old: &Cache) -> (Dirty, Option<u64>, &'static 
     };
     let mut dirty = Dirty::default();
     let mut lost = false;
-    let replay = fsevents::replay_since(roots, &[], since, REPLAY_TIMEOUT, &mut |change| {
-        match change {
-            Change::Path { path, is_dir } => {
-                if let Some(parent) = path.parent() {
-                    dirty.dirs.insert(parent.to_path_buf());
+    let replay =
+        fsevents::replay_since(
+            roots,
+            &[],
+            since,
+            REPLAY_TIMEOUT,
+            &mut |change| match change {
+                Change::Path { path, is_dir } => {
+                    if let Some(parent) = path.parent() {
+                        dirty.dirs.insert(parent.to_path_buf());
+                    }
+                    if is_dir {
+                        dirty.dirs.insert(path);
+                    }
                 }
-                if is_dir {
-                    dirty.dirs.insert(path);
-                }
-            }
-            Change::RescanUnder(path) => dirty.under.push(path),
-            Change::RescanAll => lost = true,
-        }
-    });
+                Change::RescanUnder(path) => dirty.under.push(path),
+                Change::RescanAll => lost = true,
+            },
+        );
     match replay {
         Ok(r) if r.complete && !lost => (dirty, Some(r.resume_from), "fsevents"),
         Ok(r) => (dirty, Some(r.resume_from), "mtime"),
@@ -374,21 +379,24 @@ fn remove_one(finding: &Finding, now: i64, ledger: &Path) -> Result<Option<Strin
     let mut context = serde_json::Map::new();
     context.insert("source".into(), "sweep".into());
     context.insert("reason".into(), fresh.reason.clone().into());
-    crate::core::history::append_to_base(ledger, &crate::core::history::Entry {
-        ts: chrono::Utc::now(),
-        command: crate::core::history::ActionKind::Reclaim,
-        candidate_id: None,
-        rule_id: None,
-        path: finding.fs_path.clone(),
-        size_bytes: fresh.bytes,
-        df_before: free_before,
-        df_after: None,
-        actually_freed: None,
-        reversible: false,
-        undo_cmd: None,
-        rule_confidence: None,
-        context,
-    });
+    crate::core::history::append_to_base(
+        ledger,
+        &crate::core::history::Entry {
+            ts: chrono::Utc::now(),
+            command: crate::core::history::ActionKind::Reclaim,
+            candidate_id: None,
+            rule_id: None,
+            path: finding.fs_path.clone(),
+            size_bytes: fresh.bytes,
+            df_before: free_before,
+            df_after: None,
+            actually_freed: None,
+            reversible: false,
+            undo_cmd: None,
+            rule_confidence: None,
+            context,
+        },
+    );
     Ok(None)
 }
 
@@ -524,7 +532,8 @@ mod tests {
 
     #[test]
     fn names_in_reasons_cannot_write_terminal_escapes() {
-        let root = std::env::temp_dir().join(format!("ds-sweep-esc-{:016x}", rand::random::<u64>()));
+        let root =
+            std::env::temp_dir().join(format!("ds-sweep-esc-{:016x}", rand::random::<u64>()));
         let item = root.join("item");
         fs::create_dir_all(&item).unwrap();
         fs::write(item.join("\u{1b}[2Jstate.sqlite"), b"x").unwrap();

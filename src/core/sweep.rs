@@ -345,11 +345,7 @@ pub fn run(
 /// Old listings outside this run's roots stay. Under the roots, a fully walked
 /// item's listings replace its old ones; an unfinished item keeps its old
 /// listings with any fresh ones laid over them; vanished items drop out.
-fn next_cache(
-    roots: &[PathBuf],
-    old: &Cache,
-    walked: Walked,
-) -> Cache {
+fn next_cache(roots: &[PathBuf], old: &Cache, walked: Walked) -> Cache {
     let complete: HashMap<&Path, bool> = walked
         .iter()
         .map(|(p, done, _)| (p.as_path(), *done))
@@ -948,7 +944,10 @@ mod tests {
         );
 
         let app = named(&found, "app");
-        assert_eq!((app.kind, app.safety, app.safe), (Kind::Cache, Safety::Safe, true));
+        assert_eq!(
+            (app.kind, app.safety, app.safe),
+            (Kind::Cache, Safety::Safe, true)
+        );
         assert!(app.bytes >= 10_000, "allocated blocks: {}", app.bytes);
         assert!(app.age_seconds.unwrap() >= MIN_AGE_SECS);
         assert!(app.complete);
@@ -957,7 +956,10 @@ mod tests {
         assert_eq!(named(&found, "claude-501").safety, Safety::Keep);
         assert_eq!(named(&found, "weights.safetensors").safety, Safety::Keep);
         let checkout = named(&found, "checkout");
-        assert_eq!((checkout.kind, checkout.safety), (Kind::Worktree, Safety::Review));
+        assert_eq!(
+            (checkout.kind, checkout.safety),
+            (Kind::Worktree, Safety::Review)
+        );
         assert_eq!(totals.stopped_by, None);
         assert_eq!(totals.safe_bytes, app.bytes);
 
@@ -982,8 +984,14 @@ mod tests {
             s.file(&format!("tmp/item{i}/deep/x.bin"), &[0; 4096]);
         }
         let (now, home) = (later(), s.0.join("home"));
-        let (_, first, cache) =
-            sweep_root(&root, &home, &Cache::default(), &Dirty::default(), 1_000, now);
+        let (_, first, cache) = sweep_root(
+            &root,
+            &home,
+            &Cache::default(),
+            &Dirty::default(),
+            1_000,
+            now,
+        );
         assert_eq!((first.dirs_read, first.dirs_reused), (10, 0));
 
         let (found, second, cache) =
@@ -1005,7 +1013,8 @@ mod tests {
         assert!(named(&found, "item1").bytes >= 65_536);
 
         // Without any change, a day-old listing is read again anyway.
-        let (_, stale, _) = sweep_root(&root, &home, &cache, &Dirty::default(), 1_000, now + 86_400);
+        let (_, stale, _) =
+            sweep_root(&root, &home, &cache, &Dirty::default(), 1_000, now + 86_400);
         assert_eq!((stale.dirs_read, stale.dirs_reused), (10, 0));
     }
 
@@ -1019,11 +1028,20 @@ mod tests {
             }
         }
         let home = s.0.join("home");
-        let (found, totals, cache) =
-            sweep_root(&root, &home, &Cache::default(), &Dirty::default(), 30, later());
+        let (found, totals, cache) = sweep_root(
+            &root,
+            &home,
+            &Cache::default(),
+            &Dirty::default(),
+            30,
+            later(),
+        );
         assert!(matches!(totals.stopped_by, Some(Stop::Entries)));
         assert!(!totals.unfinished.is_empty());
-        assert_eq!(found.len() + totals.unfinished.len() - found.iter().filter(|f| !f.complete).count(), 4);
+        assert_eq!(
+            found.len() + totals.unfinished.len() - found.iter().filter(|f| !f.complete).count(),
+            4
+        );
         for f in found.iter().filter(|f| !f.complete) {
             assert_eq!(f.safety, Safety::Review, "{f:?}");
             assert!(totals.unfinished.contains(&f.path));
@@ -1118,7 +1136,10 @@ mod tests {
             .unwrap();
         assert!(made.success());
         // Blocks forever if opened without O_NONBLOCK and no writer appears.
-        assert!(sniffs_protected(&f, &md), "a swapped path counts as protected");
+        assert!(
+            sniffs_protected(&f, &md),
+            "a swapped path counts as protected"
+        );
         fs::remove_file(&f).unwrap();
         std::os::unix::fs::symlink(s.file("g", b"plain"), &f).unwrap();
         assert!(sniffs_protected(&f, &md));
@@ -1148,10 +1169,19 @@ mod tests {
     #[test]
     fn roots_are_classified_by_location() {
         let home = Path::new("/Users/u");
-        assert_eq!(root_kind(Path::new("/Users/u/Library/Caches"), home), Kind::Cache);
-        assert_eq!(root_kind(Path::new("/Users/u/.cache/pip"), home), Kind::Cache);
+        assert_eq!(
+            root_kind(Path::new("/Users/u/Library/Caches"), home),
+            Kind::Cache
+        );
+        assert_eq!(
+            root_kind(Path::new("/Users/u/.cache/pip"), home),
+            Kind::Cache
+        );
         assert_eq!(root_kind(Path::new("/private/tmp"), home), Kind::Tmp);
         assert_eq!(root_kind(Path::new("/Users/u/.codex/tmp"), home), Kind::Tmp);
-        assert_eq!(root_kind(Path::new("/Users/u/Documents"), home), Kind::Other);
+        assert_eq!(
+            root_kind(Path::new("/Users/u/Documents"), home),
+            Kind::Other
+        );
     }
 }

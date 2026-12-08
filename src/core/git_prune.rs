@@ -778,7 +778,10 @@ impl Repo {
         let upstream = self.upstream_tip(reference.upstream.as_deref());
         item.upstream_gone = reference.upstream.is_some() && upstream.is_none();
         if !item.merged_into_main && item.upstream_gone {
-            let tree = reference.tree.as_deref().context("branch tip has no tree")?;
+            let tree = reference
+                .tree
+                .as_deref()
+                .context("branch tip has no tree")?;
             let matches = |base: &str| {
                 self.refs.get(base).and_then(|base| base.tree.as_deref()) == Some(tree)
             };
