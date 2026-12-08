@@ -251,7 +251,7 @@ fn stop_reason(totals: &Totals, opts: &Options) -> String {
             "stopped at the {} entry budget; {left} item(s) not fully measured (raise --max-entries)",
             opts.max_entries
         ),
-        Some(Stop::Cancelled) => format!("reader closed the stream; {left} item(s) not measured"),
+        Some(Stop::Cancelled) => format!("reader closed the stream; {left} item(s) not reported"),
     }
 }
 

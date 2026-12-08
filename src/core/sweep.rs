@@ -304,17 +304,20 @@ pub fn run(
                 } => {
                     totals.dirs_read += dirs_read;
                     totals.dirs_reused += dirs_reused;
+                    walked.push((finding.fs_path.clone(), finding.complete, listings));
+                    // Measured but never delivered: the reader did not get it.
+                    if cancel.load(Ordering::Relaxed) || !emit(&finding) {
+                        cancel.store(true, Ordering::Relaxed);
+                        totals.unfinished.push(finding.path.clone());
+                        continue;
+                    }
                     if !finding.complete {
                         totals.unfinished.push(finding.path.clone());
                     }
-                    walked.push((finding.fs_path.clone(), finding.complete, listings));
                     totals.findings += 1;
                     totals.bytes += finding.bytes;
                     if finding.safe {
                         totals.safe_bytes += finding.bytes;
-                    }
-                    if !cancel.load(Ordering::Relaxed) && !emit(&finding) {
-                        cancel.store(true, Ordering::Relaxed);
                     }
                 }
                 Done::Skipped(path) => totals.unfinished.push(path.to_string_lossy().into()),
@@ -1052,7 +1055,9 @@ mod tests {
         .unwrap();
         assert_eq!(calls, 3);
         assert_eq!(totals.stopped_by, Some(Stop::Cancelled));
-        assert!(!totals.unfinished.is_empty());
+        // Two delivered; the third write failed, so it was never received.
+        assert_eq!(totals.findings, 2);
+        assert_eq!(totals.unfinished.len(), 48);
     }
 
     /// `remove_dir_all` does not stop at mount points, so a mount anywhere in
