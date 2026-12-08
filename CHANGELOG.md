@@ -4,6 +4,28 @@ All notable changes to `diskspace` are recorded here. Dates are `YYYY-MM-DD`.
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-08
+
+### Added (agentic dev bloat)
+
+- **`diskspace git scan | plan | prune`**: finds stale Git worktrees and
+  branches across your code folders. `plan` is read-only and saves a plan;
+  `prune` previews it, and `prune --yes` rechecks every item right before
+  removal. Branches are only deleted with `git branch -d`, never `-D`.
+  Anything with uncommitted, untracked, unpushed, locked, or unreachable work
+  is kept, with the reason shown.
+- **Idle agent scratch worktrees** under Claude Code / Codex scratch folders are
+  removable once nothing in them changed for 24 hours and no process has files
+  open there, even if they still hold ignored build output. A worktree another
+  checkout links into (e.g. a shared `node_modules`) is always kept.
+- **`git plan` is parallel and streams**: one JSON line per repository as it
+  finishes, then a summary with elapsed time. On a 6-repo, ~230-worktree tree it
+  went from 734s to under 60s.
+- **`diskspace tmp list | dump`**: preview-first cleanup of old agent temp files
+  in `/private/tmp` and agent `tmp` folders. Active sessions are skipped.
+- **FSEvents growth watcher**: `watch` follows a persisted FSEvents cursor and
+  reports per-folder growth velocity, so you can catch what is filling the disk.
+
 ### Changed (agent-facing — `detect --json` schema)
 
 - **`diskspace detect --json` now emits an OBJECT envelope, not a bare array.**
