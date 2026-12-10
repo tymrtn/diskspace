@@ -4,6 +4,8 @@ All notable changes to `diskspace` are recorded here. Dates are `YYYY-MM-DD`.
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-10
+
 ### Added (smart notifications & auto-clean)
 
 - **`diskspace advise [--json] [--top N]`**: one read-only, ranked list of
@@ -38,6 +40,9 @@ All notable changes to `diskspace` are recorded here. Dates are `YYYY-MM-DD`.
 - **`diskspace watch preview --bundle-dir DIR`**: builds a throwaway bundle
   and posts one real notice whose buttons only log.
 - New preferences: `vm_idle_days` (14), `model_idle_days` (30).
+- **`diskspace watch install --adhoc`** signs the watch bundle locally and
+  never looks in the keychain, so installing does not raise a Developer ID
+  signing prompt.
 
 ### Fixed
 
