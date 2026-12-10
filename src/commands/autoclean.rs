@@ -79,7 +79,10 @@ fn print_outcomes(outcomes: &[ClassOutcome], ctx: &Context) {
             println!(
                 "     {:>9}  {}",
                 format_bytes(item.bytes),
-                ctx.style(&item.path.to_string_lossy().escape_default().to_string(), &dim)
+                ctx.style(
+                    &item.path.to_string_lossy().escape_default().to_string(),
+                    &dim
+                )
             );
         }
         if shown.len() > limit {

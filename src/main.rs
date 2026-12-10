@@ -216,6 +216,12 @@ enum Commands {
         #[arg(long, hide = true)]
         from_notification: bool,
     },
+    /// Container and VM disks (OrbStack, Docker Desktop, Colima, Podman,
+    /// Claude's VM): real size, running or not, last use, and what to do
+    Vm {
+        #[command(subcommand)]
+        action: Option<VmAction>,
+    },
     /// Apply a previously-built plan by hash, re-validating every step LIVE first (phase 2)
     Apply {
         /// The plan hash printed by `diskspace plan`
@@ -283,6 +289,16 @@ enum Commands {
     Grant {
         #[command(subcommand)]
         action: GrantAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum VmAction {
+    /// Delete a stopped engine's disk image, erasing everything in it. Asks
+    /// you to type the engine name; --yes does not skip that.
+    Delete {
+        #[arg(value_enum)]
+        engine: core::vm::EngineKind,
     },
 }
 
@@ -515,6 +531,10 @@ fn main() -> Result<()> {
             classes,
             from_notification,
         }) => commands::autoclean::run(classes, from_notification, &ctx),
+        Some(Commands::Vm { action }) => match action {
+            None => commands::vm::show(&ctx),
+            Some(VmAction::Delete { engine }) => commands::vm::delete(engine, &ctx),
+        },
         Some(Commands::Apply { plan_hash }) => commands::apply::run(&plan_hash, grant_ref, &ctx),
         Some(Commands::Guard { exec, need }) => {
             commands::guard::run(&exec, need.as_deref(), grant_ref, &ctx)

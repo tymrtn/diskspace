@@ -796,7 +796,7 @@ mod tests {
         let found = collect(std::slice::from_ref(&fixture.0), now, &handles().unwrap());
         assert_eq!(
             found.iter().map(Candidate::path).collect::<Vec<_>>(),
-            [sparse.clone()]
+            std::slice::from_ref(&sparse)
         );
         assert_eq!(found[0].file.allocated_bytes, before.blocks() * 512);
         assert!(found[0].file.allocated_bytes < before.len());

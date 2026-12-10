@@ -599,10 +599,10 @@ fn profile_never_touch(path: &Path, profile: &Profile) -> bool {
 /// (`len > 4096 && blocks == 0` ⇒ 0) is mirrored so an online-only file never
 /// inflates the estimate either.
 ///
-/// Only called by [`classify_dir`]; the hunt path supplies its already-computed
+/// Called by [`classify_dir`] and the VM advisor; the hunt path supplies its already-computed
 /// (already on-disk) size via [`classify_with_size`], so this is NOT on the hot
 /// path. Non-recursive into symlinks; bounded only by tree size, like the scanner.
-fn dir_size_on_disk(path: &Path) -> u64 {
+pub(crate) fn dir_size_on_disk(path: &Path) -> u64 {
     let md = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(_) => return 0,

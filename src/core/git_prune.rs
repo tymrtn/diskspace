@@ -1633,8 +1633,14 @@ mod tests {
         fs::create_dir_all(&scratch_root).unwrap();
         let idle = scratch_root.join("wt");
         let other = base.join("elsewhere");
-        run_git(&repo, &["worktree", "add", "-q", "--detach", idle.to_str().unwrap()]);
-        run_git(&repo, &["worktree", "add", "-q", "--detach", other.to_str().unwrap()]);
+        run_git(
+            &repo,
+            &["worktree", "add", "-q", "--detach", idle.to_str().unwrap()],
+        );
+        run_git(
+            &repo,
+            &["worktree", "add", "-q", "--detach", other.to_str().unwrap()],
+        );
 
         let roots = [scratch_root.to_string_lossy().into_owned()];
         let scratch = Scratch::new(&roots, Duration::ZERO, &base).unwrap();
@@ -1643,7 +1649,7 @@ mod tests {
         let report = &inventory.repos[0];
         assert!(report.branches.is_empty());
         let paths: Vec<_> = report.worktrees.iter().map(|w| w.path.clone()).collect();
-        assert_eq!(paths, [idle.clone()]);
+        assert_eq!(paths, std::slice::from_ref(&idle));
         assert!(report.worktrees[0].reasons.is_empty(), "{report:?}");
         assert!(report.worktrees[0].bytes.is_some());
 

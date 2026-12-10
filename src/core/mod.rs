@@ -4,6 +4,7 @@ pub mod bundle;
 pub mod candidate;
 pub mod classify;
 pub mod cloud;
+pub mod finding;
 #[cfg(target_os = "macos")]
 pub mod fsevents;
 pub mod fsutil;
@@ -13,6 +14,7 @@ pub mod grant;
 pub mod growth;
 pub mod history;
 pub mod metrics;
+pub mod process;
 pub mod repack;
 pub mod rules;
 pub mod safety;
@@ -22,6 +24,7 @@ pub mod sweep;
 // The growth arithmetic is fed by FSEvents, which only macOS has.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub mod velocity;
+pub mod vm;
 
 /// Crate-wide, test-only `$HOME` serialization lock.
 ///

@@ -351,10 +351,19 @@ mod tests {
         fs::create_dir_all(&scratch_root).unwrap();
         let idle = scratch_root.join("wt");
         let kept_worktree = home.join("Code/feature");
-        git(&repo, &["worktree", "add", "-q", "--detach", idle.to_str().unwrap()]);
         git(
             &repo,
-            &["worktree", "add", "-q", "--detach", kept_worktree.to_str().unwrap()],
+            &["worktree", "add", "-q", "--detach", idle.to_str().unwrap()],
+        );
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                kept_worktree.to_str().unwrap(),
+            ],
         );
 
         let agent_tmp = home.join(".claude/tmp/session.log");

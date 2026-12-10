@@ -27,6 +27,7 @@ pub mod tmp_cleanup;
 pub mod top;
 pub mod trend;
 pub mod undo;
+pub mod vm;
 pub mod watch;
 pub mod welcome;
 pub mod wizard;
