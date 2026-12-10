@@ -28,16 +28,18 @@
 //! existing convention.
 #![allow(dead_code)]
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use fs4::FileExt;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use crate::core::history::{self, ActionKind};
 use crate::core::series::{self, Observation, Source};
+use crate::core::velocity;
 use crate::profile;
 
 /// Minimum number of contributing samples before confidence is "full". Below
@@ -306,6 +308,15 @@ fn stable_ols_slope(xs: &[f64], ys: &[f64]) -> Option<f64> {
     Some(sxy / sxx)
 }
 
+/// `current_free / burn_rate`, only while filling; never negative.
+fn days_to_full(current_free: u64, burn_rate: f64) -> Option<u32> {
+    if burn_rate <= 0.0 {
+        return None;
+    }
+    let days = current_free as f64 / burn_rate;
+    (days.is_finite() && days >= 0.0).then(|| days.round().min(u32::MAX as f64) as u32)
+}
+
 /// Least-squares slope of `free_bytes` over time (bytes/day) plus a days-to-full
 /// estimate. Returns `(burn_rate, days_to_full)`:
 ///
@@ -341,22 +352,8 @@ fn burn_rate_and_days_to_full(df: &[DfSample]) -> (Option<f64>, Option<u32>) {
     let burn_rate = -slope_free;
 
     // Current free = the most recent sample's free bytes.
-    let current_free = df.last().map(|s| s.free_bytes as f64).unwrap_or(0.0);
-
-    let days = if burn_rate > 0.0 {
-        // Filling: project to empty. Saturate into u32; clamp at least 0.
-        let d = current_free / burn_rate;
-        if d.is_finite() && d >= 0.0 {
-            Some(d.round().min(u32::MAX as f64) as u32)
-        } else {
-            None
-        }
-    } else {
-        // Reclaiming or flat — never a negative days-to-full.
-        None
-    };
-
-    (Some(burn_rate), days)
+    let current_free = df.last().map_or(0, |s| s.free_bytes);
+    (Some(burn_rate), days_to_full(current_free, burn_rate))
 }
 
 // ---------------------------------------------------------------------------
@@ -384,10 +381,11 @@ pub(crate) const STEP_MIN_RATE_BYTES_PER_DAY: f64 = 100_000_000_000.0; // 100 GB
 /// samples since the most recent step discontinuity, so a one-time event (a
 /// 100 GB reclaim, a huge download) can't masquerade as an ongoing daily rate.
 /// A slope fitted across a step answers "what happened this week"; the user
-/// reads it as "what is happening now" — segmenting reconciles the two. Reads
-/// `df_series.jsonl` only — never the (much larger) per-entry series — so it is
-/// cheap enough to run on every watch tick. Advisory like everything in this
-/// module: it may notify, never actuate.
+/// reads it as "what is happening now" — segmenting reconciles the two. A
+/// cleanup with a receipt is netted out first, so it is never mistaken for
+/// a step. Reads `df_series.jsonl` and `history.jsonl` only, never the much
+/// larger per-entry series, so it is cheap enough to run on every watch tick.
+/// Advisory like everything in this module: it may notify, never actuate.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct BurnTrend {
     /// Positive = filling, negative = reclaiming. `None` until the fitted
@@ -410,6 +408,11 @@ pub struct BurnTrend {
     /// space jumped up (a reclaim), negative = dropped (a big landing).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_bytes: Option<i64>,
+    /// Free space that cleanups with a receipt in `history.jsonl` gave back
+    /// inside the window. It is taken out of the series before the fit, so a
+    /// reclaim neither reads as negative burn nor resets the fit as a step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_bytes: Option<u64>,
 }
 
 /// Compute the trailing-window burn trend from `df_series.jsonl`.
@@ -417,12 +420,82 @@ pub fn burn_trend(window_days: f64) -> Result<BurnTrend> {
     burn_trend_in(&profile::data_dir(), window_days, Utc::now())
 }
 
+/// How long after its receipt a cleanup may still show up as a free-space
+/// rise. APFS can release a big delete a tick or two late.
+const RECEIPT_CARRY_SECS: i64 = 3_600;
+
+/// Bytes a history entry says it gave back to the volume. Airlocks and
+/// doctor's airlock mode only stage bytes on the same volume, so they count
+/// only when a measured `actually_freed` says otherwise.
+fn receipt_freed_bytes(e: &history::Entry) -> u64 {
+    match e.command {
+        ActionKind::Reclaim | ActionKind::Purge | ActionKind::Offload => {
+            e.actually_freed.unwrap_or(e.size_bytes)
+        }
+        ActionKind::Doctor if !e.reversible => e.actually_freed.unwrap_or(e.size_bytes),
+        ActionKind::Doctor | ActionKind::Airlock => e.actually_freed.unwrap_or(0),
+        ActionKind::Restore => 0,
+    }
+}
+
+/// Take receipted cleanups out of a time-ordered df series. Each rise in free
+/// space is credited against receipts logged since the previous sample (or
+/// within [`RECEIPT_CARRY_SECS`] before it), never more than the receipts
+/// cover, so an unexplained jump stays in the series. The result is shifted so
+/// its last sample is the real current free space, as if every cleanup had
+/// happened before the window. Returns the adjusted series and the bytes netted.
+fn net_out_cleanups(df: &[DfSample], hist: &[history::Entry]) -> (Vec<DfSample>, u64) {
+    let Some(first) = df.first() else {
+        return (Vec::new(), 0);
+    };
+    let mut receipts: Vec<(DateTime<Utc>, u64)> = hist
+        .iter()
+        .filter(|e| e.ts > first.ts)
+        .map(|e| (e.ts, receipt_freed_bytes(e)))
+        .filter(|(_, b)| *b > 0)
+        .collect();
+    receipts.sort_by_key(|(ts, _)| *ts);
+
+    let mut credited = vec![0u64; df.len()];
+    let mut next = 0;
+    let mut pool: Vec<(DateTime<Utc>, u64)> = Vec::new();
+    for i in 1..df.len() {
+        while next < receipts.len() && receipts[next].0 <= df[i].ts {
+            pool.push(receipts[next]);
+            next += 1;
+        }
+        pool.retain(|(ts, left)| *left > 0 && (df[i].ts - *ts).num_seconds() <= RECEIPT_CARRY_SECS);
+        let mut rise = df[i].free_bytes.saturating_sub(df[i - 1].free_bytes);
+        let mut credit = 0;
+        for (_, left) in pool.iter_mut() {
+            let take = rise.min(*left);
+            *left -= take;
+            rise -= take;
+            credit += take;
+        }
+        credited[i] = credited[i - 1] + credit;
+    }
+
+    let total = credited[df.len() - 1];
+    let adjusted = df
+        .iter()
+        .zip(&credited)
+        .map(|(s, c)| DfSample {
+            free_bytes: s.free_bytes + (total - c),
+            ..s.clone()
+        })
+        .collect();
+    (adjusted, total)
+}
+
 fn burn_trend_in(base: &Path, window_days: f64, now: DateTime<Utc>) -> Result<BurnTrend> {
     let cutoff = now - chrono::Duration::milliseconds((window_days * 86_400_000.0) as i64);
-    let df: Vec<DfSample> = read_df_series_in(base)?
+    let mut df: Vec<DfSample> = read_df_series_in(base)?
         .into_iter()
         .filter(|s| s.ts >= cutoff)
         .collect();
+    df.sort_by_key(|s| s.ts);
+    let (df, cleanup) = net_out_cleanups(&df, &history::read_all_in_pub(base)?);
 
     // Fit only the samples after the most recent step discontinuity.
     let (start, step_bytes) = last_step_boundary(&df);
@@ -441,6 +514,7 @@ fn burn_trend_in(base: &Path, window_days: f64, now: DateTime<Utc>) -> Result<Bu
         window_days,
         since,
         step_bytes,
+        cleanup_bytes: (cleanup > 0).then_some(cleanup),
     })
 }
 
@@ -464,30 +538,31 @@ fn last_step_boundary(df: &[DfSample]) -> (usize, Option<i64>) {
     (0, None)
 }
 
-/// One growing entry: how much a tracked path grew inside the window.
+/// One growing folder: how much it grew inside the window.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Grower {
-    /// Display path — the entry's most recently observed path (rename-stable
-    /// identity comes from the series key).
     pub path: PathBuf,
-    /// Bytes at the first and last observation inside the window.
+    /// Bytes at the first and last sample inside the window.
     pub first_bytes: u64,
     pub last_bytes: u64,
-    /// `last - first`. Always positive here (shrinking entries are dropped).
+    /// `last - first`. Always positive here (shrinking folders are dropped).
     pub delta_bytes: u64,
-    /// Growth rate over the entry's observed span within the window.
+    /// Growth rate over the folder's sampled span within the window.
     pub per_day_bytes: f64,
 }
 
-/// Rank tracked entries by how much they GREW inside the trailing window.
-///
-/// For each series identity (inode-or-path key), take the earliest and latest
-/// observation with `ts >= now - window`; the delta is the growth. Tombstones
-/// count as 0 bytes, so an entry deleted mid-window reads as shrinking and is
-/// dropped (we attribute growth, not churn). Entries observed only once in the
-/// window carry no delta and are skipped. Reads the full per-entry series, so
-/// callers should treat this as an occasional query (a `trend` command, a
-/// once-a-day alert), not a per-tick one.
+/// The one part of the watch recorder's state that `trend` reads. The
+/// recorder itself is macOS-only; its file format is not.
+#[derive(Deserialize)]
+struct RecorderSamples {
+    #[serde(default)]
+    samples: BTreeMap<PathBuf, Vec<velocity::Sample>>,
+}
+
+/// Rank the watch recorder's folders by how much they GREW inside the
+/// trailing window: last sample minus first sample with `at >= now - window`.
+/// Folders that shrank, or have only one sample in the window, are left out.
+/// No recorder state yet means no growers.
 pub fn top_growers(window_days: f64, limit: usize) -> Result<Vec<Grower>> {
     top_growers_in(&profile::data_dir(), window_days, limit, Utc::now())
 }
@@ -498,44 +573,36 @@ fn top_growers_in(
     limit: usize,
     now: DateTime<Utc>,
 ) -> Result<Vec<Grower>> {
-    let cutoff = now - chrono::Duration::milliseconds((window_days * 86_400_000.0) as i64);
-    let series = series::read_all_in_pub(base)?;
+    let path = base.join(velocity::GROWTH_STATE_FILE);
+    let state: RecorderSamples = match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .with_context(|| format!("corrupt growth state {}", path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(e).with_context(|| format!("reading growth state {}", path.display()))
+        }
+    };
+    let cutoff = now.timestamp() - (window_days * 86_400.0) as i64;
 
-    // Per identity: (first_ts, first_bytes, last_ts, last_bytes, last_path).
-    // File order is append order, but sort by ts to be safe against merged logs.
-    type FirstLast = (DateTime<Utc>, u64, DateTime<Utc>, u64, PathBuf);
-    let mut per_key: std::collections::HashMap<crate::core::series::ObsKey, FirstLast> =
-        std::collections::HashMap::new();
-    for o in series.iter().filter(|o| o.ts >= cutoff) {
-        per_key
-            .entry(o.key.clone())
-            .and_modify(|(fts, fb, lts, lb, lp)| {
-                if o.ts < *fts {
-                    *fts = o.ts;
-                    *fb = o.bytes;
-                }
-                if o.ts >= *lts {
-                    *lts = o.ts;
-                    *lb = o.bytes;
-                    *lp = o.path.clone();
-                }
-            })
-            .or_insert((o.ts, o.bytes, o.ts, o.bytes, o.path.clone()));
-    }
-
-    let mut growers: Vec<Grower> = per_key
-        .into_values()
-        .filter(|(fts, fb, lts, lb, _)| lts > fts && lb > fb)
-        .map(|(fts, fb, lts, lb, lp)| {
-            let span_days = ((lts - fts).num_milliseconds() as f64 / 86_400_000.0).max(1.0 / 24.0);
-            let delta = lb - fb;
-            Grower {
-                path: lp,
-                first_bytes: fb,
-                last_bytes: lb,
+    let mut growers: Vec<Grower> = state
+        .samples
+        .into_iter()
+        .filter_map(|(path, samples)| {
+            let mut in_window = samples.iter().filter(|s| s.at_unix >= cutoff);
+            let first = *in_window.next()?;
+            let last = in_window.max_by_key(|s| s.at_unix)?;
+            if last.at_unix <= first.at_unix || last.bytes <= first.bytes {
+                return None;
+            }
+            let span_days = ((last.at_unix - first.at_unix) as f64 / 86_400.0).max(1.0 / 24.0);
+            let delta = last.bytes - first.bytes;
+            Some(Grower {
+                path,
+                first_bytes: first.bytes,
+                last_bytes: last.bytes,
                 delta_bytes: delta,
                 per_day_bytes: delta as f64 / span_days,
-            }
+            })
         })
         .collect();
     growers.sort_by_key(|g| std::cmp::Reverse(g.delta_bytes));
@@ -1343,28 +1410,132 @@ mod tests {
     }
 
     #[test]
-    fn top_growers_ranks_by_delta_and_drops_shrinkers() {
+    fn a_receipted_cleanup_step_is_netted_out_of_the_burn_rate() {
+        // The live failure: a steady 5 GB/day fill, then a 13.4 GB auto-clean
+        // between two 5-minute ticks. Without its receipt the jump is a step,
+        // the fit restarts after it and has no rate for half a day.
+        let gb = 1_000_000_000u64;
+        let total = 1000 * gb;
+        let now = ts(2026, 12, 10);
+        let clean_at = now - Duration::hours(2);
+        let freed = 13_479_960_576u64;
+        let seed = |base: &Path| {
+            let mut t = now - Duration::days(3);
+            let mut free = 100 * gb;
+            while t <= now {
+                append_df_sample_in(base, &df(t, free, total)).unwrap();
+                if t < clean_at && t + Duration::minutes(5) >= clean_at {
+                    free += freed;
+                }
+                t += Duration::minutes(5);
+                free -= 5 * gb / 288;
+            }
+        };
+
+        let bare = TempBase::new("trend-unreceipted");
+        seed(bare.path());
+        let t = burn_trend_in(bare.path(), 7.0, now).unwrap();
+        assert_eq!(
+            t.step_bytes.map(|b| b > 0),
+            Some(true),
+            "no receipt: a step"
+        );
+        assert_eq!(t.burn_rate_bytes_per_day, None, "two hours since the step");
+        assert_eq!(t.cleanup_bytes, None);
+
+        let base = TempBase::new("trend-receipted");
+        seed(base.path());
+        let mut receipt = hist_entry(ActionKind::Reclaim, "/Users/t/.cache", clean_at);
+        receipt.size_bytes = freed;
+        crate::core::history::append_inner_to_pub(base.path(), &receipt).unwrap();
+
+        let t = burn_trend_in(base.path(), 7.0, now).unwrap();
+        assert_eq!(t.step_bytes, None, "the receipt explains the jump");
+        assert_eq!(t.since, None, "the whole window is fitted");
+        // Capped at the rise the df actually saw: the receipt minus one
+        // tick of fill.
+        assert_eq!(t.cleanup_bytes, Some(freed - 5 * gb / 288));
+        let rate = t.burn_rate_bytes_per_day.expect("three days of samples");
+        assert!(
+            (rate - 5.0 * gb as f64).abs() < 0.1 * gb as f64,
+            "the fill rate is ~5 GB/day, got {rate}"
+        );
+        let current = read_df_series_in(base.path())
+            .unwrap()
+            .last()
+            .unwrap()
+            .free_bytes;
+        assert_eq!(
+            t.days_to_full,
+            days_to_full(current, rate),
+            "from real free space"
+        );
+    }
+
+    #[test]
+    fn a_receipt_never_hides_more_than_it_freed() {
+        // A 1 GB receipt beside a 6 GB jump: 1 GB is netted, 5 GB stays a step.
+        let gb = 1_000_000_000u64;
+        let now = ts(2026, 12, 10);
+        let m = |mins: i64| now - Duration::minutes(mins);
+        let series = vec![
+            df(m(15), 50 * gb, 1000 * gb),
+            df(m(10), 50 * gb, 1000 * gb),
+            df(m(5), 56 * gb, 1000 * gb),
+            df(m(0), 56 * gb, 1000 * gb),
+        ];
+        let mut receipt = hist_entry(ActionKind::Purge, "/x", m(7));
+        receipt.size_bytes = gb;
+        let (adjusted, netted) = net_out_cleanups(&series, &[receipt]);
+        assert_eq!(netted, gb);
+        assert_eq!(adjusted[3].free_bytes, 56 * gb, "ends at real free space");
+        assert_eq!(adjusted[2].free_bytes - adjusted[1].free_bytes, 5 * gb);
+        assert_eq!(last_step_boundary(&adjusted), (2, Some(5 * gb as i64)));
+    }
+
+    /// One folder's size history: `(when, bytes)`, oldest first.
+    type History<'a> = &'a [(DateTime<Utc>, u64)];
+
+    /// Write a recorder state with the given folder histories.
+    fn write_growth(base: &Path, folders: &[(&str, History)]) {
+        let samples: BTreeMap<&str, Vec<velocity::Sample>> = folders
+            .iter()
+            .map(|(path, pts)| {
+                let pts = pts
+                    .iter()
+                    .map(|(at, bytes)| velocity::Sample {
+                        at_unix: at.timestamp(),
+                        bytes: *bytes,
+                    })
+                    .collect();
+                (*path, pts)
+            })
+            .collect();
+        let state = serde_json::json!({ "last_event_id": 7, "samples": samples });
+        std::fs::write(
+            base.join(velocity::GROWTH_STATE_FILE),
+            serde_json::to_vec(&state).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn top_growers_ranks_recorder_folders_by_delta_and_drops_shrinkers() {
         let base = TempBase::new("growers");
         let now = ts(2026, 7, 10);
         let d = |days: i64| now - Duration::days(days);
-
-        let batch = vec![
-            // /big grows 100 → 900 over 5 days (+800).
-            series_obs("/big", 100, d(5), Source::Full),
-            series_obs("/big", 900, d(0), Source::Full),
-            // /small grows 10 → 60 (+50).
-            series_obs("/small", 10, d(5), Source::Full),
-            series_obs("/small", 60, d(0), Source::Full),
-            // /shrinker declines 500 → 100 — must NOT appear.
-            series_obs("/shrinker", 500, d(5), Source::Full),
-            series_obs("/shrinker", 100, d(0), Source::Full),
-            // /once observed a single time — no delta, skipped.
-            series_obs("/once", 999, d(3), Source::Full),
-            // /ancient grew, but entirely OUTSIDE the window — skipped.
-            series_obs("/ancient", 1, d(40), Source::Full),
-            series_obs("/ancient", 100_000, d(30), Source::Full),
-        ];
-        crate::core::series::append_batch_in_pub(base.path(), &batch).unwrap();
+        write_growth(
+            base.path(),
+            &[
+                // /big grows 100 → 900 over 5 days (+800), with an earlier
+                // out-of-window sample that must not count.
+                ("/big", &[(d(20), 1), (d(5), 100), (d(2), 400), (d(0), 900)]),
+                ("/small", &[(d(5), 10), (d(0), 60)]),
+                ("/shrinker", &[(d(5), 500), (d(0), 100)]),
+                ("/once", &[(d(3), 999)]),
+                ("/ancient", &[(d(40), 1), (d(30), 100_000)]),
+            ],
+        );
 
         let growers = top_growers_in(base.path(), 7.0, 10, now).unwrap();
         let paths: Vec<&str> = growers.iter().map(|g| g.path.to_str().unwrap()).collect();
@@ -1384,16 +1555,17 @@ mod tests {
     }
 
     #[test]
-    fn top_growers_tombstone_reads_as_shrink_not_growth() {
-        let base = TempBase::new("growers-tombstone");
+    fn top_growers_is_empty_without_recorder_state_and_fails_loud_on_corruption() {
+        let base = TempBase::new("growers-missing");
         let now = ts(2026, 7, 10);
-        let batch = vec![
-            series_obs("/deleted", 5_000, now - Duration::days(3), Source::Full),
-            // Tombstone carries bytes=0 — the entry shrank, so it must not rank.
-            series_obs("/deleted", 0, now - Duration::days(1), Source::Tombstone),
-        ];
-        crate::core::series::append_batch_in_pub(base.path(), &batch).unwrap();
-        let growers = top_growers_in(base.path(), 7.0, 10, now).unwrap();
-        assert!(growers.is_empty(), "a deleted entry is churn, not growth");
+        assert!(top_growers_in(base.path(), 7.0, 10, now)
+            .unwrap()
+            .is_empty());
+        std::fs::write(base.path().join(velocity::GROWTH_STATE_FILE), "{ torn").unwrap();
+        let err = top_growers_in(base.path(), 7.0, 10, now).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("corrupt growth state"),
+            "{err:#}"
+        );
     }
 }

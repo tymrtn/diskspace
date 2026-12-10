@@ -68,6 +68,10 @@ pub struct Grower {
     pub bytes_per_day: f64,
 }
 
+/// The growth recorder's state file in the data dir. Its `samples` map (folder
+/// to size history, oldest first) is what `trend` ranks.
+pub const GROWTH_STATE_FILE: &str = "growth.json";
+
 /// What one watch growth tick did. Plain data, so the watch can report it on
 /// every platform even though only macOS has the FSEvents feed behind it.
 #[derive(Debug, Default, Serialize)]
@@ -78,6 +82,12 @@ pub struct GrowthOutcome {
     pub measured: Vec<PathBuf>,
     /// Folders still waiting for budget.
     pub pending: usize,
+    /// Directories a rescan still has to list.
+    pub frontier: usize,
+    /// A rescan (lost or stale cursor) is under way.
+    pub rescanning: bool,
+    /// The budget ran out with work left; it was saved and resumes next tick.
+    pub partial: bool,
     /// The journal replay finished; when false, changes may have been skipped
     /// and only already-tracked folders were re-measured.
     pub replay_complete: bool,

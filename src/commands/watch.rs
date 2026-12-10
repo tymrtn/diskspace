@@ -5,6 +5,7 @@
 //!   * uninstall — unload and remove the plist
 //!   * status    — show whether the agent is installed, running, last result
 //!   * run       — one check tick; called by launchd every 5 minutes
+//!   * record    — only the measurement part of a tick, timed; no notifications
 //!
 //! Behavior on a `run` tick:
 //!   * Read free / total bytes for $HOME's filesystem.
@@ -39,6 +40,7 @@ use crate::core::metrics::{self, DfSample};
 use crate::core::notify::{self, Notice, Poster};
 use crate::core::rules;
 use crate::core::scanner;
+use crate::core::series;
 use crate::core::velocity;
 use crate::output::{format_bytes, Context};
 use crate::profile;
@@ -100,7 +102,6 @@ const WATCH_SCAN_BUDGET_SECS: u64 = 120;
 /// Includes walk callbacks and post-processing checkpoints, so the number of
 /// retained paths is strictly lower than this cap.
 const WATCH_SCAN_MAX_WORK: u64 = 500_000;
-const TRUEUP_RETRY_BACKOFF_SECS: i64 = 6 * 60 * 60;
 
 /// Trend alerts are a forecast, so they re-nag slowly: once a day while the
 /// projection stays under the threshold. (Threshold alerts own the fast cadence.)
@@ -141,10 +142,6 @@ struct WatchState {
     /// forecast ping never resets the urgent re-nag timer. serde-default.
     #[serde(default)]
     last_trend_notified_ts: Option<chrono::DateTime<chrono::Utc>>,
-    /// Last failed daily true-up. Prevents a HOME that cannot finish inside the
-    /// bounded window from consuming 5 seconds on every five-minute tick.
-    #[serde(default)]
-    last_trueup_failure_ts: Option<chrono::DateTime<chrono::Utc>>,
     /// When the safe-class auto-clean last ran, for its rate limit. serde-default.
     #[serde(default)]
     last_autoclean_ts: Option<chrono::DateTime<chrono::Utc>>,
@@ -238,15 +235,6 @@ fn should_autoreclaim(
         Some(t) => (now - t).num_seconds() >= AUTORECLAIM_MIN_INTERVAL_SECS,
         None => true,
     }
-}
-
-fn trueup_retry_deferred(
-    last_failure: Option<chrono::DateTime<chrono::Utc>>,
-    now: chrono::DateTime<chrono::Utc>,
-) -> bool {
-    last_failure.is_some_and(|failed_at| {
-        now.signed_duration_since(failed_at).num_seconds() < TRUEUP_RETRY_BACKOFF_SECS
-    })
 }
 
 /// Pure safe-subset filter for autonomous reclaim. A candidate is eligible only
@@ -701,12 +689,10 @@ fn watch_scan_budget() -> scanner::ScanBudget {
     )
 }
 
-fn run_with_scan_budget(
-    ctx: &Context,
-    scan_budget: &scanner::ScanBudget,
-    effects: &Effects,
-) -> Result<()> {
-    // FSEvents reports canonical paths (not aliases such as /var on macOS).
+/// Canonical HOME (FSEvents reports canonical paths, not aliases such as /var
+/// on macOS), the data dir, and the held watch lock, so two ticks never
+/// overlap.
+fn tick_context() -> Result<(PathBuf, PathBuf, fs::File)> {
     let home = home_dir()?.canonicalize().context("resolving HOME")?;
     let data_dir = profile::data_dir();
     fs::create_dir_all(&data_dir)?;
@@ -716,11 +702,71 @@ fn run_with_scan_budget(
         .truncate(false)
         .open(data_dir.join("watch.lock"))?;
     lock.try_lock().context("acquiring the watch tick lock")?;
+    Ok((home, data_dir, lock))
+}
+
+/// `watch record`: one measurement tick on the production budget (a df
+/// sample, then [`record`]) with no notification, clean-up or reclaim. Prints
+/// how long it took and what the recorder did.
+pub fn record_once(ctx: &Context) -> Result<()> {
+    let started = std::time::Instant::now();
+    let (home, data_dir, _lock) = tick_context()?;
+    let (free_bytes, total_bytes) = df_free_and_total(&home).context("reading df")?;
+    let now = chrono::Utc::now();
+    metrics::append_df_sample(&DfSample {
+        ts: now,
+        free_bytes,
+        total_bytes,
+    })?;
+    let mut notes = Vec::new();
+    let growth = record(&home, &data_dir, &watch_scan_budget(), now, &mut notes);
+    let secs = started.elapsed().as_secs_f64();
+
+    if ctx.json {
+        println!(
+            "{}",
+            serde_json::to_string(&serde_json::json!({
+                "duration_secs": secs,
+                "free_bytes": free_bytes,
+                "total_bytes": total_bytes,
+                "growth": growth,
+                "notes": notes,
+            }))?
+        );
+        return Ok(());
+    }
+    let dim = Style::new().dim();
+    let summary = match &growth {
+        None => "no growth recorder".to_owned(),
+        Some(g) if g.partial => format!(
+            "partial: {} folder(s) measured, {} waiting, {} dir(s) left to list; resumes next tick",
+            g.measured.len(),
+            g.pending,
+            g.frontier
+        ),
+        Some(g) => format!("complete: {} folder(s) measured", g.measured.len()),
+    };
+    println!("  record: {summary} ({secs:.1}s)");
+    for line in growth.iter().flat_map(|g| growth_lines(&home, &g.top)) {
+        println!("  {}", ctx.style(&line, &dim));
+    }
+    for note in &notes {
+        println!("  {}", ctx.style(note, &dim));
+    }
+    Ok(())
+}
+
+fn run_with_scan_budget(
+    ctx: &Context,
+    scan_budget: &scanner::ScanBudget,
+    effects: &Effects,
+) -> Result<()> {
+    let (home, data_dir, _lock) = tick_context()?;
     let (free_bytes, total_bytes) = df_free_and_total(&home).context("reading df")?;
     let pct_free = pct_of(free_bytes, total_bytes);
 
-    // Record the cheap whole-volume signal independently of scanner success. A
-    // slow daily true-up must never create a blind spot in burn-rate history.
+    // Record the cheap whole-volume signal first, so a recorder tick that runs
+    // out of budget never leaves a gap in burn-rate history.
     let df_sample = DfSample {
         ts: chrono::Utc::now(),
         free_bytes,
@@ -796,52 +842,25 @@ fn run_with_scan_budget(
 
     // --- Autonomous reclaim (gated) ----------------------------------------
     // Only when the user has turned on the standing opt-in AND we are urgent AND
-    // the rate-limit has elapsed. Self-contained and best-effort: a reclaim error
-    // must never crash the tick. Advances `last_autoreclaim_ts` only after a
-    // complete scan, so a budget timeout remains immediately retryable.
-    let autoreclaim = if should_autoreclaim(
+    // the rate-limit has elapsed. It works from the recorder's folder sizes, so
+    // it never waits on a walk of HOME. Self-contained and best-effort: a
+    // reclaim error must never crash the tick, and any attempt (even a skipped
+    // one) starts the rate-limit, so a skip logs at most once per interval.
+    let autoreclaim = should_autoreclaim(
         prof_watch_autoreclaim(),
         level,
         prior.last_autoreclaim_ts,
         now,
-    ) {
-        Some(auto_reclaim(&home, scan_budget))
-    } else {
-        None
-    };
-    let last_autoreclaim_ts = if autoreclaim
-        .as_ref()
-        .is_some_and(|outcome| outcome.scan_complete)
-    {
+    )
+    .then(|| auto_reclaim(&home, &data_dir));
+    let last_autoreclaim_ts = if autoreclaim.is_some() {
         Some(now)
     } else {
         prior.last_autoreclaim_ts
     };
 
-    // Advisory measurement runs after urgent actuation has had first claim on the
-    // shared budget. Back off a failed daily true-up for six hours; otherwise a
-    // HOME that consistently needs >5s would spend 5s on every five-minute run.
-    let tick_state = scanner::load_tick_state();
-    let trueup_due =
-        now.signed_duration_since(tick_state.last_full_walk) >= chrono::Duration::hours(24);
-    let trueup_deferred = trueup_due && trueup_retry_deferred(prior.last_trueup_failure_ts, now);
-    let mut recorder = if trueup_deferred {
-        None
-    } else {
-        record_tick_with_budget(&home, scan_budget)
-    };
-    let advisory = recorder
-        .as_ref()
-        .and_then(|outcome| outcome.advisory.clone());
-    let last_trueup_failure_ts = if !trueup_due || recorder.is_some() {
-        None
-    } else if trueup_deferred {
-        prior.last_trueup_failure_ts
-    } else {
-        Some(now)
-    };
-
-    let growth = growth_tick(&home, scan_budget, now, recorder.as_mut());
+    // Advisory measurement runs after urgent actuation, on the same budget.
+    let growth = record(&home, &data_dir, scan_budget, now, &mut notes);
 
     let critical = pct_free < notify::CRITICAL_PCT_FREE;
     let mut noted = |result: Result<Posted>| match result {
@@ -919,7 +938,6 @@ fn run_with_scan_budget(
         last_notified_pct,
         last_autoreclaim_ts,
         last_trend_notified_ts,
-        last_trueup_failure_ts,
         last_autoclean_ts,
     };
     save_state(&new_state).ok();
@@ -934,7 +952,6 @@ fn run_with_scan_budget(
                 "total_bytes": total_bytes,
                 "notified": notified,
                 "posted": posted,
-                "advisory": advisory,
                 "autoclean": cleaned,
                 "autoreclaim": autoreclaim,
                 "trend": trend,
@@ -973,9 +990,6 @@ fn run_with_scan_budget(
         }
         if let Some(Posted::Held(gate)) = &posted {
             println!("  {}", ctx.style(&format!("notice held: {gate:?}"), &dim));
-        }
-        if let Some(note) = &advisory {
-            println!("  {}", ctx.style(note, &dim));
         }
         if let (Some(rate), Some(days)) = (trend.burn_rate_bytes_per_day, trend.days_to_full) {
             if rate > 0.0 {
@@ -1054,43 +1068,104 @@ fn growth_lines(home: &Path, top: &[velocity::Grower]) -> Vec<String> {
         .collect()
 }
 
-/// Re-measure the folders FSEvents says changed since the last tick and rank
-/// the fastest growers. Advisory only, like the recorder: it shares the scan
-/// budget, never actuates, and a failure only costs this tick's growth report.
+/// One recorder tick: retire the old recorder's state (once, keeping a
+/// `.bak`), then let the growth recorder re-measure what changed. Advisory
+/// only: it never actuates, a budget hit saves its progress for the next tick
+/// (`partial`), and a failure costs only this tick's growth report, with a
+/// line in `notes`. Shared by `watch run` and `watch record`.
+fn record(
+    home: &Path,
+    data_dir: &Path,
+    scan_budget: &scanner::ScanBudget,
+    now: chrono::DateTime<chrono::Utc>,
+    notes: &mut Vec<String>,
+) -> Option<velocity::GrowthOutcome> {
+    retire_legacy_state(data_dir, now, notes);
+    match growth_tick(home, data_dir, scan_budget, now) {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            notes.push(format!("growth recorder skipped: {e:#}"));
+            None
+        }
+    }
+}
+
+/// The old recorder walked all of HOME and kept every entry it saw:
+/// `tick_state.json` grew past 150 MB and `series.jsonl` past 400 MB. Move the
+/// first aside (nothing reads it now; the growth recorder keeps its own
+/// cursor in `growth.json`) and cut the second to its recent days. Both keep a
+/// full `.bak`. After the first run this costs two `stat` calls.
+fn retire_legacy_state(
+    data_dir: &Path,
+    now: chrono::DateTime<chrono::Utc>,
+    notes: &mut Vec<String>,
+) {
+    let tick_state = data_dir.join("tick_state.json");
+    if let Ok(md) = fs::metadata(&tick_state) {
+        let backup = series::backup_path(&tick_state, now);
+        match fs::rename(&tick_state, &backup) {
+            Ok(()) => notes.push(format!(
+                "retired tick_state.json ({}) to {}",
+                format_bytes(md.len()),
+                backup.display()
+            )),
+            Err(e) => notes.push(format!("could not retire tick_state.json: {e}")),
+        }
+    }
+    match series::compact_in(data_dir, series::COMPACT_ABOVE_BYTES, now) {
+        Ok(Some(done)) => notes.push(format!(
+            "compacted series.jsonl from {} to {} (last {} days kept, full copy at {})",
+            format_bytes(done.bytes_before),
+            format_bytes(done.bytes_after),
+            series::KEEP_DAYS,
+            done.backup.display()
+        )),
+        Ok(None) => {}
+        Err(e) => notes.push(format!("could not compact series.jsonl: {e:#}")),
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn growth_tick(
     home: &Path,
+    data_dir: &Path,
     scan_budget: &scanner::ScanBudget,
     now: chrono::DateTime<chrono::Utc>,
-    recorder: Option<&mut RecorderOutcome>,
-) -> Option<velocity::GrowthOutcome> {
+) -> Result<Option<velocity::GrowthOutcome>> {
     use crate::core::growth;
     growth::tick(
-        &growth::GrowthConfig::for_home(home),
+        &growth::GrowthConfig::for_home(home, data_dir),
         scan_budget,
         now.timestamp(),
-        recorder.and_then(|outcome| outcome.baseline.take()),
     )
-    .map_err(|e| eprintln!("(watch: growth feed skipped: {:#})", e))
-    .ok()
-    .inspect(|outcome| {
-        if !outcome.replay_complete {
-            eprintln!(
-                "(watch: FSEvents replay incomplete; queued tracked folders for a bounded rescan)"
-            );
-        }
-    })
+    .map(Some)
 }
 
-/// FSEvents is macOS-only; elsewhere the watch reports no growth feed.
+/// FSEvents is macOS-only; elsewhere the watch has no growth recorder.
 #[cfg(not(target_os = "macos"))]
 fn growth_tick(
     _home: &Path,
+    _data_dir: &Path,
     _scan_budget: &scanner::ScanBudget,
     _now: chrono::DateTime<chrono::Utc>,
-    _recorder: Option<&mut RecorderOutcome>,
-) -> Option<velocity::GrowthOutcome> {
-    None
+) -> Result<Option<velocity::GrowthOutcome>> {
+    Ok(None)
+}
+
+/// Each tracked folder's latest size from the growth recorder.
+#[cfg(target_os = "macos")]
+fn recorder_folders(data_dir: &Path) -> Result<Vec<(PathBuf, u64)>> {
+    let state = crate::core::growth::load_state(&data_dir.join(velocity::GROWTH_STATE_FILE))?;
+    Ok(state
+        .samples
+        .into_iter()
+        .filter_map(|(path, samples)| Some((path, samples.last()?.bytes)))
+        .collect())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn recorder_folders(_data_dir: &Path) -> Result<Vec<(PathBuf, u64)>> {
+    anyhow::bail!("no growth recorder on this platform")
 }
 
 /// Read the standing `watch_autoreclaim` opt-in from the profile. Best-effort: a
@@ -1107,8 +1182,6 @@ fn prof_watch_autoreclaim() -> bool {
 struct AutoReclaimOutcome {
     bytes_freed: u64,
     items: usize,
-    #[serde(skip)]
-    scan_complete: bool,
 }
 
 /// Perform one gated, autonomous reclaim of SAFE regenerable caches. Called only
@@ -1117,14 +1190,17 @@ struct AutoReclaimOutcome {
 /// propagating, so the watch tick never crashes.
 ///
 /// Selection is deliberately conservative and defense-in-depth:
-///   1. Fresh scan of `$HOME`, build candidates the same way `detect`/`reclaim` do.
+///   1. Take the growth recorder's folders under `$HOME` (latest size each; the
+///      recorder never reads app containers) and build candidates the same way
+///      `detect`/`reclaim` do. There is no walk of HOME, so a huge HOME can't
+///      starve it.
 ///   2. Keep only [`is_autoreclaim_safe`] items (confidence floor + recovery class
 ///      in {auto, redownload, rebuild} — never `recreate`/`manual`/`irreversible`).
 ///   3. Pressure-test each survivor (the same check `reclaim` runs); the test
 ///      independently blocks databases, secret stores, and in-use paths.
 ///   4. Delete survivors, appending each to the receipts ledger with an
 ///      `auto: true` context marker so the action is auditable.
-fn auto_reclaim(home: &Path, scan_budget: &scanner::ScanBudget) -> AutoReclaimOutcome {
+fn auto_reclaim(home: &Path, data_dir: &Path) -> AutoReclaimOutcome {
     use crate::commands::check;
     use crate::commands::detect::build_candidates_pub;
     use crate::core::history::{self, ActionKind, Entry as HistEntry};
@@ -1132,7 +1208,6 @@ fn auto_reclaim(home: &Path, scan_budget: &scanner::ScanBudget) -> AutoReclaimOu
     let zero = AutoReclaimOutcome {
         bytes_freed: 0,
         items: 0,
-        scan_complete: false,
     };
 
     let rules = match rules::load_builtin() {
@@ -1145,17 +1220,18 @@ fn auto_reclaim(home: &Path, scan_budget: &scanner::ScanBudget) -> AutoReclaimOu
             return zero;
         }
     };
-    // Prune app sandbox containers — the background auto-reclaim scan must never
-    // read into other apps' data (Sequoia's "access data from other apps" TCC
-    // prompt). Safe regenerable caches diskspace auto-reclaims live outside those
-    // containers, so nothing reclaimable is lost.
-    let scan = match scanner::scan_excluding_appdata_bounded(home, &rules, scan_budget) {
-        Ok(s) => s,
+    let folders = match recorder_folders(data_dir) {
+        Ok(folders) => folders,
         Err(e) => {
-            eprintln!("(watch: auto-reclaim skipped — scan failed: {})", e);
+            eprintln!("(watch: auto-reclaim skipped — no recorder data: {e:#})");
             return zero;
         }
     };
+    let in_home: Vec<_> = folders
+        .into_iter()
+        .filter(|(path, _)| path.starts_with(home))
+        .collect();
+    let scan = scanner::scan_from_measured(home, &rules, &in_home);
     let prof = profile::load().unwrap_or_default();
     let home_str = home.to_string_lossy().to_string();
     let candidates = build_candidates_pub(&scan, &rules, &prof, &home_str);
@@ -1210,89 +1286,7 @@ fn auto_reclaim(home: &Path, scan_budget: &scanner::ScanBudget) -> AutoReclaimOu
         }
     }
 
-    AutoReclaimOutcome {
-        bytes_freed,
-        items,
-        scan_complete: true,
-    }
-}
-
-/// Record this watch tick into the P1 measurement layer. Returns the tick's
-/// advisory note (if any) so the caller can surface it — but the caller takes NO
-/// action on it (advisory only; df can never widen a scan).
-///
-/// Best-effort throughout: every sub-step that can fail (rule load, scan, series
-/// append, df-sample append, tick-state persist) is swallowed with a log line so
-/// a measurement error can never crash `watch run`. Mirrors `history::append`'s
-/// posture. Production state lands under `~/.diskspace` via the `profile`-keyed
-/// helpers (which resolve from `$HOME`).
-#[cfg(test)]
-fn record_tick(home: &Path, free_bytes: u64, total_bytes: u64) -> Option<String> {
-    let budget = watch_scan_budget();
-    let sample = DfSample {
-        ts: chrono::Utc::now(),
-        free_bytes,
-        total_bytes,
-    };
-    metrics::append_df_sample(&sample).ok();
-    record_tick_with_budget(home, &budget).and_then(|outcome| outcome.advisory)
-}
-
-struct RecorderOutcome {
-    advisory: Option<String>,
-    #[cfg(target_os = "macos")]
-    baseline: Option<crate::core::growth::FullWalkBaseline>,
-}
-
-fn record_tick_with_budget(
-    home: &Path,
-    scan_budget: &scanner::ScanBudget,
-) -> Option<RecorderOutcome> {
-    // Load the rule set the same way `scan` / `detect` do.
-    let rules = match rules::load_builtin() {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("(watch: recorder skipped — failed to load rules: {})", e);
-            return None;
-        }
-    };
-
-    // Load prior tick state (default if absent → "due for a full walk").
-    let state = scanner::load_tick_state();
-
-    // Compute in an isolated worker with no durable writes. Only after a complete
-    // outcome reaches this caller do we append observations and advance state;
-    // a hard timeout therefore cannot publish half of a measurement tick.
-    #[cfg(target_os = "macos")]
-    let journal_head = crate::core::fsevents::current_event_id();
-    let outcome = match scanner::measure_tick_bounded(home, &rules, &state, scan_budget) {
-        Ok(o) => o,
-        Err(e) => {
-            eprintln!("(watch: recorder tick failed: {})", e);
-            return None;
-        }
-    };
-
-    if let Err(e) = scanner::persist_tick_observations(&outcome) {
-        eprintln!("(watch: recorder failed to persist observations: {})", e);
-        return None;
-    }
-
-    // Persist the next tick state atomically (temp + rename). Best-effort.
-    if let Err(e) = scanner::save_tick_state(&outcome.next_state) {
-        eprintln!("(watch: recorder failed to persist tick state: {})", e);
-    }
-
-    Some(RecorderOutcome {
-        advisory: outcome.advisory,
-        #[cfg(target_os = "macos")]
-        baseline: outcome
-            .widened_to_full
-            .then_some(crate::core::growth::FullWalkBaseline {
-                journal_head,
-                dirs: outcome.next_state.dir_mtimes,
-            }),
-    })
+    AutoReclaimOutcome { bytes_freed, items }
 }
 
 fn launch_agent_plist_path() -> Result<PathBuf> {
@@ -1304,7 +1298,7 @@ fn launch_agent_plist_path() -> Result<PathBuf> {
 }
 
 fn state_dir() -> Result<PathBuf> {
-    Ok(home_dir()?.join(".diskspace"))
+    Ok(profile::data_dir())
 }
 
 fn state_file() -> Result<PathBuf> {
@@ -1424,7 +1418,6 @@ mod tests {
             last_notified_pct: None,
             last_autoreclaim_ts: None,
             last_trend_notified_ts: None,
-            last_trueup_failure_ts: None,
             last_autoclean_ts: None,
         }
     }
@@ -1818,20 +1811,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn failed_trueup_is_deferred_for_six_hours_then_retried() {
-        let now = chrono::Utc::now();
-        assert!(trueup_retry_deferred(
-            Some(now - chrono::Duration::hours(1)),
-            now
-        ));
-        assert!(!trueup_retry_deferred(
-            Some(now - chrono::Duration::hours(6)),
-            now
-        ));
-        assert!(!trueup_retry_deferred(None, now));
-    }
-
     // ---- is_autoreclaim_safe subset filter ----------------------------------
 
     #[test]
@@ -1924,11 +1903,10 @@ mod tests {
     // =======================================================================
     // Recorder wiring — integration-style test against a tempdir $HOME.
     //
-    // `record_tick` drives the PRODUCTION measurement helpers, all of which
-    // resolve their on-disk location from `profile::data_dir()` → `$HOME`. By
-    // pointing `$HOME` at a throwaway tempdir we exercise the real append path
-    // (scanner::tick → series::append_batch, metrics::append_df_sample,
-    // scanner::save_tick_state) WITHOUT ever touching the real `~/.diskspace`.
+    // The watch tick resolves its state from `profile::data_dir()` → `$HOME`.
+    // Pointing `$HOME` at a throwaway tempdir exercises the real paths
+    // (df sample, legacy-state retirement, growth state) WITHOUT ever touching
+    // the real `~/.diskspace`.
     //
     // `$HOME` is process-global, so this test serializes itself via the SHARED
     // crate-wide `HOME_TEST_LOCK` (also held by the `doctor` and `selfcheck`
@@ -1961,10 +1939,8 @@ mod tests {
         }
     }
 
-    /// Seed a small tree under `home` so the recorder's scan/tick has something
-    /// real to measure. We create a `node_modules` directory (matched by the
-    /// builtin `**/node_modules` rule) with a couple of files, so the daily
-    /// true-up's `scan()` keeps it and emits a `Source::Full` observation.
+    /// A rule-matched cache folder (`**/node_modules`), a symlink cycle and an
+    /// app container with data in it, under `home`.
     fn seed_tree(home: &Path) {
         let nm = home.join("proj").join("node_modules");
         fs::create_dir_all(&nm).unwrap();
@@ -1975,9 +1951,6 @@ mod tests {
             f.flush().unwrap();
         }
 
-        // Pathological topology guards: a symlink cycle must never be followed,
-        // and the background daily true-up must prune app containers just like
-        // the incremental and auto-reclaim paths.
         #[cfg(unix)]
         std::os::unix::fs::symlink(home, home.join("cycle-to-home")).unwrap();
         let container = home.join("Library/Containers/com.example.app/Data/node_modules");
@@ -1986,7 +1959,7 @@ mod tests {
     }
 
     #[test]
-    fn watch_returns_df_result_when_measurement_budget_is_exhausted() {
+    fn watch_tick_survives_an_exhausted_budget_and_retires_the_old_tick_state() {
         let base = TempBase::new("budget-exhaustion");
         let home = base.path.clone();
         seed_tree(&home);
@@ -1997,6 +1970,7 @@ mod tests {
         let tick_state = data_dir.join("tick_state.json");
         fs::write(&series, b"existing-series\n").unwrap();
         fs::write(&tick_state, b"existing-tick-state\n").unwrap();
+        // No work at all: the recorder can only save its cursor and stop.
         let budget = scanner::ScanBudget::for_work(0);
         let ctx = Context {
             json: false,
@@ -2029,108 +2003,80 @@ mod tests {
 
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
         assert!(home.join(".diskspace/watch_state.json").exists());
-        assert_eq!(fs::read(&series).unwrap(), b"existing-series\n");
-        assert_eq!(fs::read(&tick_state).unwrap(), b"existing-tick-state\n");
+        assert_eq!(
+            fs::read(&series).unwrap(),
+            b"existing-series\n",
+            "small: kept"
+        );
+        assert!(!tick_state.exists(), "nothing reads the old tick state now");
+        assert_eq!(
+            fs::read(data_dir.join("tick_state.json.bak")).unwrap(),
+            b"existing-tick-state\n",
+            "the old tick state is kept as a backup"
+        );
         assert_eq!(
             fs::read_to_string(home.join(".diskspace/df_series.jsonl"))
                 .unwrap()
                 .lines()
                 .count(),
             1,
-            "df history remains available even when the advisory scan is incomplete"
+            "df history is recorded even when the recorder has no budget"
         );
     }
 
-    /// The recorder appends to `series.jsonl` + `df_series.jsonl` and writes
-    /// `tick_state.json`, and a second run reuses the prior state (incremental).
     #[test]
-    fn recorder_appends_series_df_and_persists_tick_state() {
-        let base = TempBase::new("recorder");
+    fn retiring_the_old_state_never_overwrites_a_backup_and_is_quiet_once_done() {
+        let base = TempBase::new("retire");
+        let data_dir = base.path.clone();
+        let now = chrono::Utc::now();
+        let tick_state = data_dir.join("tick_state.json");
+        fs::write(data_dir.join("tick_state.json.bak"), b"older backup").unwrap();
+        fs::write(&tick_state, b"legacy").unwrap();
+
+        let mut notes = Vec::new();
+        retire_legacy_state(&data_dir, now, &mut notes);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].starts_with("retired tick_state.json"), "{notes:?}");
+        let stamped = data_dir.join(format!("tick_state.json.{}.bak", now.timestamp()));
+        assert_eq!(fs::read(&stamped).unwrap(), b"legacy");
+        assert_eq!(
+            fs::read(data_dir.join("tick_state.json.bak")).unwrap(),
+            b"older backup"
+        );
+
+        notes.clear();
+        retire_legacy_state(&data_dir, now, &mut notes);
+        assert!(notes.is_empty(), "nothing left to retire: {notes:?}");
+    }
+
+    #[test]
+    fn auto_reclaim_candidates_come_from_recorder_folders_without_a_walk() {
+        let base = TempBase::new("measured");
         let home = base.path.clone();
         seed_tree(&home);
-
         let _guard = HomeGuard::set(&home);
-
-        // `profile::data_dir()` now resolves under the tempdir HOME.
-        let data_dir = crate::profile::data_dir();
-        let series = data_dir.join("series.jsonl");
-        let df_series = data_dir.join("df_series.jsonl");
-        let tick_state = data_dir.join("tick_state.json");
-
-        // Nothing recorded yet.
-        assert!(!series.exists(), "no series before first tick");
-        assert!(!df_series.exists(), "no df_series before first tick");
-        assert!(!tick_state.exists(), "no tick_state before first tick");
-
-        // --- First run: default tick state (epoch) → daily true-up (full walk).
-        let started = std::time::Instant::now();
-        let _ = record_tick(&home, 100 * 1024 * 1024 * 1024, 500 * 1024 * 1024 * 1024);
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(5),
-            "one watch tick must terminate on symlink/app-container topology"
-        );
-
-        assert!(series.exists(), "series.jsonl created on first tick");
-        assert!(df_series.exists(), "df_series.jsonl created on first tick");
-        assert!(tick_state.exists(), "tick_state.json written on first tick");
-
-        let series_len_1 = fs::read_to_string(&series).unwrap().lines().count();
-        let df_len_1 = fs::read_to_string(&df_series).unwrap().lines().count();
-        assert!(series_len_1 > 0, "series got at least one observation");
-        assert_eq!(df_len_1, 1, "exactly one df sample appended per tick");
-
-        // The first tick was a full true-up: last_full_walk is now (not epoch).
-        let state_1 = scanner::load_tick_state();
-        let epoch = chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0).unwrap();
-        assert!(
-            state_1.last_full_walk > epoch,
-            "first tick ran the daily true-up and advanced last_full_walk off the epoch sentinel"
-        );
-        assert!(
-            state_1
-                .dir_mtimes
-                .keys()
-                .all(|path| !path.starts_with(home.join("Library/Containers"))),
-            "watch daily true-up must not retain app-container paths"
-        );
-
-        // --- Second run: reuses prior state → within 24h → incremental path.
-        let _ = record_tick(&home, 99 * 1024 * 1024 * 1024, 500 * 1024 * 1024 * 1024);
-
-        let df_len_2 = fs::read_to_string(&df_series).unwrap().lines().count();
-        assert_eq!(df_len_2, 2, "second tick appended a second df sample");
-
-        // df_series is append-only — the first sample is still present.
-        let df_samples: Vec<crate::core::metrics::DfSample> =
-            crate::core::metrics::read_df_series().unwrap();
+        let rules = rules::load_builtin().unwrap();
+        let nm = home.join("proj/node_modules");
+        let measured = vec![
+            (nm.clone(), 123),
+            (home.join("proj/gone/node_modules"), 5),
+            (home.join("cycle-to-home"), 7),
+            (home.join("proj"), 9),
+        ];
+        let scan = scanner::scan_from_measured(&home, &rules, &measured);
+        let kept: Vec<_> = scan
+            .entries
+            .iter()
+            .map(|e| (e.path.clone(), e.size_bytes))
+            .collect();
         assert_eq!(
-            df_samples.len(),
-            2,
-            "both df samples persisted, append-only"
+            kept,
+            vec![(nm, 123)],
+            "only rule-matched folders that still exist, at the recorder's size"
         );
-        assert_eq!(df_samples[0].free_bytes, 100 * 1024 * 1024 * 1024);
-        assert_eq!(df_samples[1].free_bytes, 99 * 1024 * 1024 * 1024);
-
-        // The second run reused the prior state: it stayed within 24h, so it did
-        // NOT run another full walk — last_full_walk is UNCHANGED from run 1.
-        let state_2 = scanner::load_tick_state();
-        assert_eq!(
-            state_2.last_full_walk, state_1.last_full_walk,
-            "second tick reused prior state (incremental — no new full walk within 24h)"
-        );
-
-        // series.jsonl is append-only: the second tick never truncated it.
-        let series_len_2 = fs::read_to_string(&series).unwrap().lines().count();
         assert!(
-            series_len_2 >= series_len_1,
-            "series.jsonl is append-only across ticks (never truncated)"
-        );
-
-        // Every persisted series line parses (no torn/interleaved writes).
-        let obs = crate::core::series::read_all().unwrap();
-        assert!(
-            !obs.is_empty(),
-            "series observations round-trip via the store"
+            scan.entries[0].ino.is_some(),
+            "identity comes from a fresh lstat"
         );
     }
 

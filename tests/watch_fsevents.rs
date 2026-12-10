@@ -69,10 +69,14 @@ fn watch_runs_a_baseline_replays_changes_and_recovers_a_stale_cursor() {
         Path::new("/bin"),
     ])
     .unwrap();
+    // A first tick lists every root; keep that to the sandbox.
+    let shared_tmp = sandbox.0.join("tmp");
+    fs::create_dir(&shared_tmp).unwrap();
     let run = || {
         let output = Command::new(env!("CARGO_BIN_EXE_diskspace"))
             .args(["watch", "run", "--json"])
             .env("HOME", &home)
+            .env("DISKSPACE_SHARED_TMP", &shared_tmp)
             .env("PATH", &path)
             .output()
             .unwrap();
@@ -90,22 +94,39 @@ fn watch_runs_a_baseline_replays_changes_and_recovers_a_stale_cursor() {
         parsed
     };
 
+    // Run until a rescan has listed and measured everything, however many
+    // ticks the budget needs. Returns the home folders measured on the way.
+    let run_until_whole = |first: &mut Option<Value>| {
+        let mut measured: Vec<String> = Vec::new();
+        for _ in 0..20 {
+            let out = run();
+            measured.extend(home_measurements(&out, &home).into_iter().map(String::from));
+            let partial = out["growth"]["partial"] == true;
+            first.get_or_insert(out);
+            if !partial {
+                measured.sort_unstable();
+                measured.dedup();
+                return measured;
+            }
+        }
+        panic!("the rescan never finished");
+    };
+
     let data = home.join(".diskspace");
-    let tick_file = data.join("tick_state.json");
     let growth_file = data.join("growth.json");
-    let first = run();
-    assert_eq!(first["growth"]["started"], true);
-    let tick = read_json(&tick_file);
-    let initial_bytes = fs::metadata(changed.join("cache.bin")).unwrap().blocks() * 512;
-    assert_eq!(
-        tick["dir_mtimes"][changed.to_str().unwrap()][1],
-        initial_bytes
+    let mut first = None;
+    run_until_whole(&mut first);
+    assert_eq!(first.unwrap()["growth"]["started"], true);
+    assert!(
+        !data.join("tick_state.json").exists(),
+        "the full-walk recorder is gone"
     );
-    assert!(tick["last_full_walk"].as_str().unwrap() > "1970");
+    let initial_bytes = fs::metadata(changed.join("cache.bin")).unwrap().blocks() * 512;
     let changed_key = changed.to_str().unwrap();
     let untouched_key = untouched.to_str().unwrap();
     let mut baseline = read_json(&growth_file);
     assert!(baseline["last_event_id"].is_u64());
+    assert!(baseline["rescan_finished_at"].is_i64(), "{baseline}");
     assert_eq!(baseline["samples"][changed_key][0]["bytes"], initial_bytes);
     assert_eq!(
         baseline["samples"][untouched_key].as_array().unwrap().len(),
@@ -131,7 +152,6 @@ fn watch_runs_a_baseline_replays_changes_and_recovers_a_stale_cursor() {
         let mut unfinished = 0;
         loop {
             let growth_before = fs::read(&growth_file).unwrap();
-            let tick_before = fs::read(&tick_file).unwrap();
             let later = run();
             assert_eq!(later["growth"]["started"], false);
             if later["growth"]["replay_complete"] != true {
@@ -139,7 +159,6 @@ fn watch_runs_a_baseline_replays_changes_and_recovers_a_stale_cursor() {
                 // rescanned by design. Undo it, as if it had been killed
                 // before saving, and wait for a replay that finishes.
                 fs::write(&growth_file, growth_before).unwrap();
-                fs::write(&tick_file, tick_before).unwrap();
                 unfinished += 1;
                 assert!(
                     Instant::now() < deadline,
@@ -169,10 +188,6 @@ fn watch_runs_a_baseline_replays_changes_and_recovers_a_stale_cursor() {
             );
             std::thread::sleep(Duration::from_millis(250));
         }
-        assert_eq!(
-            read_json(&tick_file)["last_full_walk"],
-            tick["last_full_walk"]
-        );
         let saved = read_json(&growth_file);
         assert_eq!(
             saved["samples"][untouched_key],
@@ -181,18 +196,24 @@ fn watch_runs_a_baseline_replays_changes_and_recovers_a_stale_cursor() {
         assert_eq!(saved["samples"][changed_key][1]["bytes"], expected);
     }
 
+    // A cursor the journal no longer has: the next ticks list everything
+    // again and re-measure both folders, resuming across ticks if they must.
     let mut saved = read_json(&growth_file);
     saved["last_event_id"] = Value::from(u64::MAX);
+    saved["rescan_finished_at"] = Value::Null;
     fs::write(&growth_file, serde_json::to_vec(&saved).unwrap()).unwrap();
-    let recovered = run();
+    let mut recovered = None;
+    let measured = run_until_whole(&mut recovered);
+    let recovered = recovered.unwrap();
     assert_eq!(recovered["growth"]["replay_complete"], false);
-    let mut measured = home_measurements(&recovered, &home);
-    measured.sort_unstable();
     assert_eq!(measured, [changed_key, untouched_key]);
-    assert_eq!(recovered["growth"]["pending"], 0);
-    assert!(read_json(&growth_file)["last_event_id"].as_u64().unwrap() < u64::MAX);
-    assert_eq!(
-        read_json(&tick_file)["last_full_walk"],
-        tick["last_full_walk"]
+    // Each folder is measured once per rescan, never again by its listing.
+    assert_eq!(home_measurements(&recovered, &home).len(), 2, "{recovered}");
+    let after = read_json(&growth_file);
+    assert!(after["last_event_id"].as_u64().unwrap() < u64::MAX);
+    assert!(after["rescan_started_at"].is_null(), "{after}");
+    assert!(
+        after["rescan_finished_at"].is_i64(),
+        "the rescan finished: {after}"
     );
 }

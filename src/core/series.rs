@@ -10,8 +10,10 @@
 //!   * `$HOME`-scoped; no network; no privilege APIs.
 //!   * append is best-effort — failures are logged, never panic (mirrors
 //!     `history::append`).
-//!   * `series.jsonl` is never pruned; the daily rollup is fully recomputable
-//!     from raw by deleting `series.daily.jsonl` + `series.rollup.hw`.
+//!   * `series.jsonl` is cut to its last [`KEEP_DAYS`] days once it passes
+//!     [`COMPACT_ABOVE_BYTES`], after a full `.bak` of it is kept (see
+//!     [`compact_in`]). The daily rollup is recomputable from raw by
+//!     deleting `series.daily.jsonl` + `series.rollup.hw`.
 //!
 //! Unlike `history::append` (which opens/closes per line, lockless), the batch
 //! writer here takes ONE fs4 exclusive lock for the whole batch so concurrent
@@ -23,7 +25,7 @@
 //! `profile::save`) until those wires are connected.
 #![allow(dead_code)]
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, Datelike, TimeZone, Utc};
 use fs4::FileExt;
 use serde::{Deserialize, Serialize};
@@ -197,6 +199,113 @@ fn daily_path_in(base: &Path) -> PathBuf {
 }
 fn rollup_hw_path_in(base: &Path) -> PathBuf {
     base.join("series.rollup.hw")
+}
+
+// ---------------------------------------------------------------------------
+// Compaction
+// ---------------------------------------------------------------------------
+
+/// Past this size `series.jsonl` is compacted on the next watch tick.
+pub const COMPACT_ABOVE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Compaction keeps this many days of raw observations, well past the 7-day
+/// trend window.
+pub const KEEP_DAYS: i64 = 30;
+
+/// What one compaction did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Compaction {
+    /// Hard link to the untouched original.
+    pub backup: PathBuf,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    pub kept_lines: usize,
+}
+
+/// `path` + `.bak`, or `path` + `.<now>.bak` when that is taken, so an older
+/// backup is never overwritten.
+pub(crate) fn backup_path(path: &Path, now: DateTime<Utc>) -> PathBuf {
+    let mut plain = path.as_os_str().to_owned();
+    plain.push(".bak");
+    let plain = PathBuf::from(plain);
+    if !plain.exists() {
+        return plain;
+    }
+    let mut stamped = path.as_os_str().to_owned();
+    stamped.push(format!(".{}.bak", now.timestamp()));
+    PathBuf::from(stamped)
+}
+
+/// Compact `<base>/series.jsonl` once it is larger than `above_bytes`
+/// ([`COMPACT_ABOVE_BYTES`] in production): keep only lines stamped within the last
+/// [`KEEP_DAYS`]. The original is hard-linked to a `.bak` first, so every
+/// dropped line is still on disk. The file is streamed line by line under the
+/// writers' lock, never held in memory. `None` when the file is missing or
+/// small enough.
+pub(crate) fn compact_in(
+    base: &Path,
+    above_bytes: u64,
+    now: DateTime<Utc>,
+) -> Result<Option<Compaction>> {
+    let path = series_path_in(base);
+    let bytes_before = match std::fs::metadata(&path) {
+        Ok(md) if md.len() > above_bytes => md.len(),
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let file = std::fs::File::open(&path)?;
+    FileExt::lock(&file)?;
+    let backup = backup_path(&path, now);
+    if let Err(e) = std::fs::hard_link(&path, &backup) {
+        let _ = FileExt::unlock(&file);
+        return Err(e).with_context(|| format!("backing up {}", path.display()));
+    }
+    let tmp = path.with_extension(format!("jsonl.compact.{}", std::process::id()));
+    let result = (|| -> Result<Compaction> {
+        #[derive(Deserialize)]
+        struct Stamp {
+            ts: DateTime<Utc>,
+        }
+        let cutoff = now - chrono::Duration::days(KEEP_DAYS);
+        let mut out = BufWriter::new(std::fs::File::create(&tmp)?);
+        let mut reader = std::io::BufReader::new(&file);
+        let mut line = Vec::new();
+        let mut kept_lines = 0;
+        loop {
+            line.clear();
+            if std::io::BufRead::read_until(&mut reader, b'\n', &mut line)? == 0 {
+                break;
+            }
+            // Torn or unreadable lines are skipped by every reader; the
+            // backup still has them.
+            let keep = serde_json::from_slice::<Stamp>(&line).is_ok_and(|s| s.ts >= cutoff);
+            if keep {
+                out.write_all(&line)?;
+                if !line.ends_with(b"\n") {
+                    out.write_all(b"\n")?;
+                }
+                kept_lines += 1;
+            }
+        }
+        let out = out.into_inner().map_err(|e| e.into_error())?;
+        out.sync_all()?;
+        let bytes_after = out.metadata()?.len();
+        std::fs::rename(&tmp, &path)?;
+        Ok(Compaction {
+            backup: backup.clone(),
+            bytes_before,
+            bytes_after,
+            kept_lines,
+        })
+    })();
+    if result.is_err() {
+        // The original is untouched; drop the half-made copies.
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&backup);
+    }
+    let _ = FileExt::unlock(&file);
+    result.map(Some)
 }
 
 // ---------------------------------------------------------------------------
@@ -608,6 +717,56 @@ mod tests {
             when,
             None,
         )
+    }
+
+    #[test]
+    fn compaction_keeps_the_recent_days_and_backs_up_the_whole_file() {
+        let base = TempBase::new("compact");
+        let now = ts(2026, 12, 10, 12, 0, 0);
+        let day = |n: i64| now - chrono::Duration::days(n);
+        let batch = vec![
+            obs("/old", 1, day(KEEP_DAYS + 5)),
+            obs("/edge", 2, day(KEEP_DAYS) + chrono::Duration::minutes(1)),
+            obs("/week", 3, day(6)),
+            obs("/today", 4, now),
+        ];
+        append_batch_in(base.path(), &batch).unwrap();
+        let path = series_path_in(base.path());
+        let original = std::fs::read(&path).unwrap();
+        // A torn tail line is dropped from the live file but kept in the backup.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"{\"v\":1,\"ts\":\"2026-12-")
+            .unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+
+        assert_eq!(
+            compact_in(base.path(), size, now).unwrap(),
+            None,
+            "small enough"
+        );
+
+        let done = compact_in(base.path(), size - 1, now).unwrap().unwrap();
+        assert_eq!(done.kept_lines, 3);
+        assert_eq!(done.bytes_before, size);
+        assert_eq!(done.backup, base.path().join("series.jsonl.bak"));
+        let kept: Vec<_> = read_all_in(base.path())
+            .unwrap()
+            .into_iter()
+            .map(|o| o.path)
+            .collect();
+        assert_eq!(kept, ["/edge", "/week", "/today"].map(PathBuf::from));
+        let backup = std::fs::read(&done.backup).unwrap();
+        assert!(backup.starts_with(&original) && backup.len() as u64 == size);
+        assert_eq!(done.bytes_after, std::fs::metadata(&path).unwrap().len());
+
+        // A second compaction never overwrites the first backup.
+        append_batch_in(base.path(), &[obs("/today", 5, now)]).unwrap();
+        let again = compact_in(base.path(), 0, now).unwrap().unwrap();
+        assert_ne!(again.backup, done.backup);
+        assert_eq!(std::fs::read(&done.backup).unwrap(), backup);
     }
 
     #[test]

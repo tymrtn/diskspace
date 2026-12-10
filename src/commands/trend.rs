@@ -1,10 +1,10 @@
 //! `diskspace trend` — the velocity view: where is the disk HEADED, and what is
 //! driving it?
 //!
-//! Everything here is read-only and advisory: it reads the P1 measurement logs
-//! (`df_series.jsonl` for the whole-volume burn rate, `series.jsonl` for
-//! per-entry growth attribution) and never touches the filesystem or the
-//! actuation path. The snapshot commands (`detect`, `scan`) answer "what can I
+//! Everything here is read-only and advisory: it reads `df_series.jsonl` and
+//! the cleanup receipts in `history.jsonl` for the whole-volume burn rate, and
+//! the watch recorder's `growth.json` for per-folder growth, and never touches
+//! the filesystem or the actuation path. The snapshot commands (`detect`, `scan`) answer "what can I
 //! delete now?"; this answers "why is the disk filling, and how fast?" — the
 //! question a threshold alert can't.
 
@@ -130,6 +130,18 @@ pub fn run(window_days: f64, top: usize, ctx: &Context) -> Result<()> {
             )
         );
     }
+    if let Some(cleaned) = trend.cleanup_bytes {
+        println!(
+            "  {}",
+            ctx.style(
+                &format!(
+                    "{} freed by logged cleanups is left out of the rate",
+                    output::format_bytes(cleaned)
+                ),
+                &dim
+            )
+        );
+    }
     println!(
         "  {}",
         ctx.style(&format!("{} df sample(s) in fit", trend.samples), &dim)
@@ -138,7 +150,7 @@ pub fn run(window_days: f64, top: usize, ctx: &Context) -> Result<()> {
 
     if growers.is_empty() {
         println!(
-            "  {}  no tracked entry grew inside the window",
+            "  {}  no tracked folder grew inside the window",
             ctx.style("○", &dim)
         );
     } else {

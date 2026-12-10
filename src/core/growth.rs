@@ -1,15 +1,22 @@
-//! Change-driven folder growth for `diskspace watch`.
+//! The watch's growth recorder: change-driven folder growth.
 //!
 //! Each watch tick replays the FSEvents journal from a persisted cursor (so a
 //! restarted process resumes where the last tick stopped), maps every changed
 //! path to the watched folder it belongs to, re-measures only those folders,
 //! and keeps a few size samples per folder so the fastest growers can be named
-//! in bytes per day, hidden folders included.
+//! in bytes per day, hidden folders included. `trend`, `top` and `advise` read
+//! the same folder history.
+//!
+//! When the cursor is lost or too old, a rescan lists every root again. Its
+//! walk frontier is saved with the rest of the state, so a home too big for one
+//! tick is covered over several, and a tick that runs out of budget keeps what
+//! it measured instead of failing.
 
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -72,8 +79,14 @@ pub struct GrowthConfig {
 
 impl GrowthConfig {
     /// `~/Library/<area>/<app>`, `~/<dir>/<child>` (hidden dirs included) and
-    /// `/private/tmp/<item>`; app containers excluded (TCC prompt).
-    pub fn for_home(home: &Path) -> Self {
+    /// `/private/tmp/<item>`; app containers (TCC prompt) and diskspace's own
+    /// state excluded. The state file lives in `data_dir`.
+    /// `$DISKSPACE_SHARED_TMP` replaces `/private/tmp`, so a test can run the
+    /// shipped binary without measuring this Mac's shared scratch.
+    pub fn for_home(home: &Path, data_dir: &Path) -> Self {
+        let shared_tmp = std::env::var_os("DISKSPACE_SHARED_TMP")
+            .filter(|dir| !dir.is_empty())
+            .map_or_else(|| PathBuf::from("/private/tmp"), PathBuf::from);
         Self {
             roots: vec![
                 WatchRoot {
@@ -87,7 +100,7 @@ impl GrowthConfig {
                     world_writable: false,
                 },
                 WatchRoot {
-                    path: PathBuf::from("/private/tmp"),
+                    path: shared_tmp,
                     depth: 1,
                     world_writable: true,
                 },
@@ -95,9 +108,9 @@ impl GrowthConfig {
             home: home.to_path_buf(),
             excludes: scanner::appdata_excludes(home)
                 .into_iter()
-                .chain([home.join(".diskspace")])
+                .chain([home.join(".diskspace"), data_dir.to_path_buf()])
                 .collect(),
-            state_file: home.join(".diskspace").join("growth.json"),
+            state_file: data_dir.join(velocity::GROWTH_STATE_FILE),
             max_entries_per_folder: FOLDER_MAX_ENTRIES,
         }
     }
@@ -140,6 +153,16 @@ pub struct GrowthState {
     /// adds no sample, so the history keeps its shape.
     #[serde(default)]
     pub verified: BTreeMap<PathBuf, i64>,
+    /// Directories whose entries still have to be listed into `pending`: the
+    /// walk frontier of a rescan or a split, saved so it resumes next tick.
+    #[serde(default)]
+    pub frontier: BTreeSet<PathBuf>,
+    /// When the rescan in progress began (unix seconds); `None` when idle.
+    #[serde(default)]
+    pub rescan_started_at: Option<i64>,
+    /// When the last rescan finished.
+    #[serde(default)]
+    pub rescan_finished_at: Option<i64>,
 }
 
 /// Load the state. A missing file is a fresh start; an unreadable or corrupt
@@ -225,6 +248,25 @@ const MAX_PENDING: usize = MAX_TRACKED_FOLDERS;
 /// exceeds this cap plus MAX_TRACKED_FOLDERS.
 const MAX_PENDING_TRUSTED: usize = MAX_PENDING * 4;
 
+fn queue_folder(
+    roots: &[WatchRoot],
+    samples: &BTreeMap<PathBuf, Vec<Sample>>,
+    pending: &mut BTreeSet<PathBuf>,
+    folder: PathBuf,
+) {
+    let untrusted = roots
+        .iter()
+        .any(|r| r.world_writable && folder.starts_with(&r.path));
+    let cap = if untrusted {
+        MAX_PENDING
+    } else {
+        MAX_PENDING_TRUSTED
+    };
+    if folder.to_str().is_some() && (pending.len() < cap || samples.contains_key(&folder)) {
+        pending.insert(folder);
+    }
+}
+
 fn queue_change(
     roots: &[WatchRoot],
     splits: &BTreeSet<PathBuf>,
@@ -232,19 +274,7 @@ fn queue_change(
     pending: &mut BTreeSet<PathBuf>,
     change: Change,
 ) {
-    let mut queue = |folder: PathBuf| {
-        let untrusted = roots
-            .iter()
-            .any(|r| r.world_writable && folder.starts_with(&r.path));
-        let cap = if untrusted {
-            MAX_PENDING
-        } else {
-            MAX_PENDING_TRUSTED
-        };
-        if folder.to_str().is_some() && (pending.len() < cap || samples.contains_key(&folder)) {
-            pending.insert(folder);
-        }
-    };
+    let mut queue = |folder: PathBuf| queue_folder(roots, samples, pending, folder);
     match change {
         Change::Path { path, is_dir } => {
             if let Some(folder) = folder_for(roots, splits, &path, is_dir) {
@@ -339,13 +369,16 @@ fn prune(state: &mut GrowthState, now: i64) {
     state.splits.retain(|p| p.symlink_metadata().is_ok());
     let excess = state.samples.len().saturating_sub(MAX_TRACKED_FOLDERS);
     if excess > 0 {
-        let mut slowest_first: Vec<(f64, i64, PathBuf)> = state
+        // Among folders with no rate yet, the smallest go first: a rescan
+        // measures more folders than fit, and a big folder's baseline is the
+        // one that later shows gigabytes of growth.
+        let mut slowest_first: Vec<(f64, u64, PathBuf)> = state
             .samples
             .iter()
             .map(|(p, v)| {
                 (
                     rate_to_now(v, now).unwrap_or(f64::NEG_INFINITY),
-                    v.last().map_or(i64::MIN, |s| s.at_unix),
+                    v.last().map_or(0, |s| s.bytes),
                     p.clone(),
                 )
             })
@@ -361,8 +394,17 @@ fn prune(state: &mut GrowthState, now: i64) {
     verified.retain(|p, _| samples.contains_key(p));
 }
 
-/// Re-measure pending folders, smallest known first, until the shared budget
-/// runs out. Returns the folders measured.
+/// A folder too large to measure whole: its children become the folders, and
+/// listing it puts them in the queue.
+fn split(state: &mut GrowthState, folder: PathBuf) {
+    state.samples.remove(&folder);
+    state.splits.insert(folder.clone());
+    state.frontier.insert(folder);
+}
+
+/// Re-measure pending folders until the shared budget runs out: tracked
+/// folders first (smallest first), so live growth stays current during a long
+/// rescan, then new ones. Returns the folders measured.
 fn measure_pending(
     state: &mut GrowthState,
     cfg: &GrowthConfig,
@@ -375,7 +417,7 @@ fn measure_pending(
             .samples
             .get(p)
             .and_then(|v| v.last())
-            .map_or(0, |s| s.bytes)
+            .map_or((1, 0), |s| (0, s.bytes))
     });
     let mut measured = Vec::new();
     for folder in order {
@@ -392,10 +434,7 @@ fn measure_pending(
             Ok(PathSize::Missing) => {
                 state.samples.remove(&folder);
             }
-            Ok(PathSize::TooLarge) => {
-                state.samples.remove(&folder);
-                state.splits.insert(folder.clone());
-            }
+            Ok(PathSize::TooLarge) => split(state, folder.clone()),
             // Shared budget spent: this folder and the rest wait for next tick.
             Err(_) if budget.is_exhausted() => break,
             // Unreadable (permissions): retrying would fail the same way.
@@ -458,10 +497,7 @@ fn verify_tracked(
             Ok(PathSize::Missing) => {
                 state.samples.remove(&folder);
             }
-            Ok(PathSize::TooLarge) => {
-                state.samples.remove(&folder);
-                state.splits.insert(folder);
-            }
+            Ok(PathSize::TooLarge) => split(state, folder),
             Err(_) if budget.is_exhausted() => break,
             // Unreadable: check again after the interval, not every tick.
             Err(_) => {
@@ -472,54 +508,88 @@ fn verify_tracked(
     changed
 }
 
-/// Fill available history slots from the recorder's full walk without a second
-/// filesystem traversal. Prefer the largest folders and keep existing history.
-fn seed_baseline(
+/// List every root again: the cursor was lost or is too old, so which folders
+/// changed in the meantime is unknown. The listing happens a slice per tick.
+fn start_rescan(state: &mut GrowthState, cfg: &GrowthConfig, now: i64) {
+    state
+        .frontier
+        .extend(cfg.roots.iter().map(|root| root.path.clone()));
+    state.rescan_started_at.get_or_insert(now);
+}
+
+/// Measured, or re-checked and found unchanged, at or after `since`.
+fn checked_since(state: &GrowthState, folder: &Path, since: i64) -> bool {
+    let sampled = state
+        .samples
+        .get(folder)
+        .and_then(|v| v.last())
+        .is_some_and(|s| s.at_unix >= since);
+    sampled || state.verified.get(folder).is_some_and(|&at| at >= since)
+}
+
+/// Put one directory's entries in the queue: folders into `pending`, and
+/// directories above folder depth (or split) back into the frontier. Fails only
+/// when the budget runs out, and then the directory is listed again next tick.
+fn list_dir(
     state: &mut GrowthState,
     cfg: &GrowthConfig,
-    dirs: HashMap<PathBuf, (i64, u64)>,
-    now: i64,
-) {
-    let slots = MAX_TRACKED_FOLDERS.saturating_sub(state.samples.len());
-    if slots == 0 {
-        return;
-    }
-    let mut candidates: Vec<_> = dirs
-        .into_iter()
-        .filter_map(|(path, (_, bytes))| {
-            if state.samples.contains_key(&path)
-                || cfg.excludes.iter().any(|e| path.starts_with(e))
-                || folder_for(&cfg.roots, &state.splits, &path, true).as_ref() != Some(&path)
-            {
-                return None;
-            }
-            Some((std::cmp::Reverse(bytes), path))
-        })
-        .collect();
-    candidates.sort_unstable();
-    for (std::cmp::Reverse(bytes), path) in candidates.into_iter().take(slots) {
-        state.samples.insert(
-            path,
-            vec![Sample {
-                at_unix: now,
-                bytes,
-            }],
-        );
-    }
-}
-
-pub struct FullWalkBaseline {
-    pub journal_head: u64,
-    pub dirs: HashMap<PathBuf, (i64, u64)>,
-}
-
-/// One watch tick: replay changes, re-measure the folders they touched, rank.
-pub fn tick(
-    cfg: &GrowthConfig,
+    dir: &Path,
     budget: &ScanBudget,
-    now: i64,
-    baseline: Option<FullWalkBaseline>,
-) -> Result<GrowthOutcome> {
+) -> Result<()> {
+    budget.checkpoint()?;
+    // Gone or unreadable: there is nothing to list.
+    let (Ok(md), Ok(entries)) = (fs::metadata(dir), fs::read_dir(dir)) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        budget.checkpoint()?;
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() || cfg.excludes.iter().any(|e| path.starts_with(e)) {
+            continue;
+        }
+        let is_dir = file_type.is_dir();
+        // Another volume mounted inside a root is not this disk's growth.
+        if is_dir && !entry.metadata().is_ok_and(|child| child.dev() == md.dev()) {
+            continue;
+        }
+        match folder_for(&cfg.roots, &state.splits, &path, is_dir) {
+            // Already measured since this rescan began (the requeue of known
+            // folders, or an earlier tick of it): measuring again is waste.
+            Some(folder)
+                if state
+                    .rescan_started_at
+                    .is_some_and(|since| checked_since(state, &folder, since)) => {}
+            Some(folder) => queue_folder(&cfg.roots, &state.samples, &mut state.pending, folder),
+            None if is_dir => {
+                state.frontier.insert(path);
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+/// List frontier directories while the queue has room. A directory leaves the
+/// frontier only once fully listed, so a budget hit costs one re-listing.
+fn expand_frontier(state: &mut GrowthState, cfg: &GrowthConfig, budget: &ScanBudget) {
+    while state.pending.len() < MAX_PENDING {
+        let Some(dir) = state.frontier.first().cloned() else {
+            break;
+        };
+        if list_dir(state, cfg, &dir, budget).is_err() {
+            break;
+        }
+        state.frontier.remove(&dir);
+    }
+}
+
+/// One recorder tick: replay changes, re-measure the folders they touched,
+/// re-check stale ones, continue any rescan, rank. Running out of budget is
+/// not an error: what was measured is saved and the rest waits for next tick.
+pub fn tick(cfg: &GrowthConfig, budget: &ScanBudget, now: i64) -> Result<GrowthOutcome> {
     let mut state = match load_state(&cfg.state_file) {
         Ok(state) => state,
         Err(e) => {
@@ -536,18 +606,12 @@ pub fn tick(
     let included = |path: &PathBuf| !cfg.excludes.iter().any(|e| path.starts_with(e));
     state.samples.retain(|path, _| included(path));
     state.pending.retain(included);
-    if let Some(FullWalkBaseline { journal_head, dirs }) = baseline {
-        seed_baseline(&mut state, cfg, dirs, now);
-        if started {
-            // Replay from before, so writes during the full walk can be seen
-            // on the next tick even if their folder had already been scanned.
-            state.last_event_id = Some(journal_head);
-        }
-    }
-    let replay_complete = if started && state.last_event_id.is_some() {
-        true
-    } else if state.last_event_id.is_some() && replay_gap_exceeded(state.last_replay_at, now) {
+    state.frontier.retain(included);
+    // A first tick has no history to compare against: list everything.
+    let mut history_lost = started;
+    let replay_complete = if !started && replay_gap_exceeded(state.last_replay_at, now) {
         state.last_event_id = Some(fsevents::current_event_id());
+        history_lost = true;
         let GrowthState {
             pending,
             splits,
@@ -568,16 +632,32 @@ pub fn tick(
             last_event_id,
             &cfg.stream_roots(),
             &cfg.excludes,
-            &mut |change| queue_change(&cfg.roots, splits, samples, pending, change),
+            &mut |change| {
+                history_lost |= change == Change::RescanAll;
+                queue_change(&cfg.roots, splits, samples, pending, change)
+            },
         )?
     };
+    if history_lost {
+        start_rescan(&mut state, cfg, now);
+    }
     state.last_replay_at = Some(now);
-    // Cursor and pending folders land together, so a tick killed while
-    // measuring loses no changes.
+    // Cursor, pending folders and frontier land together, so a tick killed
+    // while measuring loses no changes.
     save_state(&cfg.state_file, &state)?;
+
     let mut measured = measure_pending(&mut state, cfg, budget, now);
     if !started {
         measured.extend(verify_tracked(&mut state, cfg, budget, now));
+    }
+    // Each pass lists at least one directory or spends the budget.
+    while !state.frontier.is_empty() && !budget.is_exhausted() {
+        expand_frontier(&mut state, cfg, budget);
+        measured.extend(measure_pending(&mut state, cfg, budget, now));
+    }
+    let partial = !state.frontier.is_empty() || !state.pending.is_empty();
+    if !partial && state.rescan_started_at.take().is_some() {
+        state.rescan_finished_at = Some(now);
     }
     prune(&mut state, now);
     save_state(&cfg.state_file, &state)?;
@@ -585,6 +665,9 @@ pub fn tick(
         started,
         measured,
         pending: state.pending.len(),
+        frontier: state.frontier.len(),
+        rescanning: state.rescan_started_at.is_some(),
+        partial,
         replay_complete,
         top: rank(&state.samples, now, TOP_GROWERS),
     })
@@ -750,9 +833,13 @@ mod tests {
         assert!(state.samples.contains_key(Path::new("/grower")));
     }
 
+    fn cfg_for(home: &str) -> GrowthConfig {
+        GrowthConfig::for_home(Path::new(home), &Path::new(home).join(".diskspace"))
+    }
+
     #[test]
     fn pending_is_capped_but_tracked_folders_still_queue() {
-        let cfg = GrowthConfig::for_home(Path::new("/Users/t"));
+        let cfg = cfg_for("/Users/t");
         let tracked = PathBuf::from("/Users/t/.cache/uv");
         let samples: BTreeMap<_, _> = [(tracked.clone(), vec![s(0, 1)])].into();
         let mut pending = BTreeSet::new();
@@ -784,7 +871,7 @@ mod tests {
 
     #[test]
     fn a_tmp_flood_cannot_block_new_home_folders() {
-        let cfg = GrowthConfig::for_home(Path::new("/Users/t"));
+        let cfg = cfg_for("/Users/t");
         let none = BTreeMap::new();
         let mut pending = BTreeSet::new();
         let mut change = |path: PathBuf| {
@@ -808,7 +895,7 @@ mod tests {
 
     #[test]
     fn a_flood_under_a_trusted_root_is_still_bounded() {
-        let cfg = GrowthConfig::for_home(Path::new("/Users/t"));
+        let cfg = cfg_for("/Users/t");
         let mut pending = BTreeSet::new();
         for i in 0..MAX_PENDING * 5 {
             queue_change(
@@ -841,7 +928,7 @@ mod tests {
 
     #[test]
     fn changes_map_to_folders_under_the_most_specific_root() {
-        let cfg = GrowthConfig::for_home(Path::new("/Users/t"));
+        let cfg = cfg_for("/Users/t");
         let none = BTreeSet::new();
         let f = |p: &str, is_dir| folder_for(&cfg.roots, &none, Path::new(p), is_dir);
 
@@ -869,7 +956,7 @@ mod tests {
 
     #[test]
     fn split_folder_routes_changes_to_its_children() {
-        let cfg = GrowthConfig::for_home(Path::new("/Users/t"));
+        let cfg = cfg_for("/Users/t");
         let splits: BTreeSet<_> = [PathBuf::from("/Users/t/Dropbox/Code")].into();
         assert_eq!(
             folder_for(
@@ -963,6 +1050,10 @@ mod tests {
 
         assert_eq!(measured, vec![small.clone()]);
         assert!(state.splits.contains(&big));
+        assert!(
+            state.frontier.contains(&big),
+            "a split folder is listed so its children get measured"
+        );
         assert!(state.pending.is_empty());
         assert_eq!(state.samples[&root.join("untouched")], vec![s(0, 7)]);
         fs::remove_dir_all(&root).ok();
@@ -1072,7 +1163,7 @@ mod tests {
             let mut unfinished = 0;
             loop {
                 let saved = fs::read(&cfg.state_file).unwrap();
-                let out = tick(&cfg, &budget(), chrono::Utc::now().timestamp(), None).unwrap();
+                let out = tick(&cfg, &budget(), chrono::Utc::now().timestamp()).unwrap();
                 if out.replay_complete {
                     return out;
                 }
@@ -1096,7 +1187,7 @@ mod tests {
             }
         };
 
-        let first = tick(&cfg, &budget(), chrono::Utc::now().timestamp(), None).unwrap();
+        let first = tick(&cfg, &budget(), chrono::Utc::now().timestamp()).unwrap();
         assert!(first.started);
         fs::write(a.join("1.bin"), vec![0u8; 4096]).unwrap();
         fs::write(b.join("1.bin"), vec![0u8; 4096]).unwrap();
@@ -1132,7 +1223,7 @@ mod tests {
         let home = temp_root("old-cursor");
         let a = home.join(".hermes/a");
         fs::create_dir_all(&a).unwrap();
-        let mut cfg = GrowthConfig::for_home(&home);
+        let mut cfg = GrowthConfig::for_home(&home, &home.join(".diskspace"));
         cfg.roots.retain(|root| root.path == home);
         let now = chrono::Utc::now().timestamp();
         save_state(
@@ -1148,7 +1239,7 @@ mod tests {
         let head = fsevents::current_event_id();
 
         let started = std::time::Instant::now();
-        let out = tick(&cfg, &ScanBudget::for_work(1_000), now, None).unwrap();
+        let out = tick(&cfg, &ScanBudget::for_work(1_000), now).unwrap();
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "an old cursor must not trigger a long replay"
@@ -1162,13 +1253,98 @@ mod tests {
     }
 
     #[test]
+    fn eviction_keeps_the_biggest_baselines_when_too_many_folders_have_no_rate() {
+        let now = 10 * DAY;
+        let mut state = GrowthState::default();
+        for i in 0..=MAX_TRACKED_FOLDERS as u64 {
+            state
+                .samples
+                .insert(PathBuf::from(format!("/f{i}")), vec![s(now, i)]);
+        }
+        prune(&mut state, now);
+        assert_eq!(state.samples.len(), MAX_TRACKED_FOLDERS);
+        assert!(
+            !state.samples.contains_key(Path::new("/f0")),
+            "smallest goes"
+        );
+        assert!(state
+            .samples
+            .contains_key(Path::new(&format!("/f{MAX_TRACKED_FOLDERS}"))));
+    }
+
+    /// Acceptance: a rescan that runs out of budget saves what it listed and
+    /// measured, reports `partial`, and the next tick carries on from there
+    /// instead of failing or starting over.
+    #[test]
+    fn a_budget_hit_saves_partial_rescan_progress_and_the_next_tick_resumes() {
+        if fsevents::current_event_id() == 0 {
+            eprintln!("skipping live replay: host FSEvents journal is unavailable");
+            return;
+        }
+        let home = temp_root("resume");
+        let mut folders = Vec::new();
+        for d in 0..5 {
+            for f in 0..3 {
+                let folder = home.join(format!("d{d}/f{f}"));
+                fs::create_dir_all(&folder).unwrap();
+                fs::write(folder.join("x.bin"), vec![0u8; 4096]).unwrap();
+                folders.push(folder);
+            }
+        }
+        let mut cfg = GrowthConfig::for_home(&home, &home.join(".diskspace"));
+        cfg.roots.retain(|root| root.path == home);
+        let t1 = chrono::Utc::now().timestamp();
+
+        // Listing the whole tree costs about 27 units and each folder 2, so 40
+        // lists everything and measures only some of it.
+        let first = tick(&cfg, &ScanBudget::for_work(40), t1).unwrap();
+        assert!(
+            first.started && first.rescanning && first.partial,
+            "{first:?}"
+        );
+        let saved = load_state(&cfg.state_file).unwrap();
+        let measured_first: Vec<PathBuf> = saved.samples.keys().cloned().collect();
+        assert!(
+            !measured_first.is_empty() && measured_first.len() < folders.len(),
+            "tick 1 measured {measured_first:?}"
+        );
+        assert!(
+            !saved.pending.is_empty() || !saved.frontier.is_empty(),
+            "the unfinished part of the rescan was saved"
+        );
+        assert_eq!(saved.rescan_started_at, Some(t1));
+
+        let t2 = t1 + 300;
+        let budget = ScanBudget::for_duration(
+            Duration::from_secs(30),
+            100_000,
+            scanner::ScanParallelism::Serial,
+        );
+        let second = tick(&cfg, &budget, t2).unwrap();
+        assert!(!second.partial && !second.rescanning, "{second:?}");
+        let saved = load_state(&cfg.state_file).unwrap();
+        assert_eq!(saved.rescan_finished_at, Some(t2));
+        let tracked: Vec<&PathBuf> = saved.samples.keys().collect();
+        assert_eq!(tracked, folders.iter().collect::<Vec<_>>());
+        for folder in &measured_first {
+            assert_eq!(
+                saved.samples[folder][0].at_unix,
+                t1,
+                "{} kept its first-tick baseline",
+                folder.display()
+            );
+        }
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
     fn stale_cursor_persists_unmeasured_folders_when_work_runs_out() {
         let home = temp_root("stale");
         let a = home.join(".hermes/a");
         let b = home.join(".hermes/b");
         fs::create_dir_all(&a).unwrap();
         fs::create_dir_all(&b).unwrap();
-        let mut cfg = GrowthConfig::for_home(&home);
+        let mut cfg = GrowthConfig::for_home(&home, &home.join(".diskspace"));
         cfg.roots.retain(|root| root.path == home);
         save_state(
             &cfg.state_file,
@@ -1180,7 +1356,7 @@ mod tests {
         )
         .unwrap();
 
-        let first = tick(&cfg, &ScanBudget::for_work(1), 1, None).unwrap();
+        let first = tick(&cfg, &ScanBudget::for_work(1), 1).unwrap();
         assert!(!first.replay_complete);
         assert_eq!(first.measured, [a]);
         let persisted = load_state(&cfg.state_file).unwrap();

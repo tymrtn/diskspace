@@ -355,6 +355,10 @@ enum WatchAction {
     Status,
     /// Run one disk-pressure check (called by launchd; you can also run it by hand)
     Run,
+    /// Run only the measurement part of a check (df sample and growth
+    /// recorder) and report how long it took. Never notifies or deletes.
+    /// Set DISKSPACE_DATA_DIR to keep its state in another directory.
+    Record,
     /// Build a throwaway watch bundle in DIR and post one real notification
     /// with this Mac's top findings; its buttons only log what they would do
     Preview {
@@ -583,6 +587,7 @@ fn main() -> Result<()> {
             WatchAction::Uninstall => commands::watch::uninstall(&ctx),
             WatchAction::Status => commands::watch::status(&ctx),
             WatchAction::Run => commands::watch::run(&ctx),
+            WatchAction::Record => commands::watch::record_once(&ctx),
             WatchAction::Preview { bundle_dir } => commands::notify_cmd::preview(&bundle_dir, &ctx),
         },
         #[cfg(target_os = "macos")]

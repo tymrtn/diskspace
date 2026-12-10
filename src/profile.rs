@@ -181,7 +181,12 @@ pub fn save(profile: &Profile) -> Result<()> {
     Ok(())
 }
 
+/// `~/.diskspace`, or `$DISKSPACE_DATA_DIR` when set, so a measurement run can
+/// read the real home while keeping every state file in a scratch copy.
 pub fn data_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("DISKSPACE_DATA_DIR").filter(|d| !d.is_empty()) {
+        return PathBuf::from(dir);
+    }
     let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
     let new_dir = PathBuf::from(&home).join(".diskspace");
 

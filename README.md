@@ -145,6 +145,8 @@ Notifications are deduped via a state file — you don't get pinged every 5 minu
 
 The watch also fits a trailing-week burn rate from its own tick history. When the projection says the disk fills within **30 days** — even with free space still comfortably above the thresholds — it sends a once-a-day forecast alert naming the top-growing path. Threshold alerts catch the cliff; the forecast catches the slow slide that arrives at the cliff. `diskspace trend` shows the full picture on demand: a free-space sparkline, burn rate, days-to-full, and which paths grew most over the window. `diskspace top` is the same view as a live TUI dashboard. All of it is advisory — trend signals never trigger a deletion.
 
+Free space that a logged cleanup gave back (auto-clean, `reclaim`, `purge`) is taken out of the burn rate, so a 13 GB clean-up never reads as the disk suddenly emptying. Per-folder growth comes from the watch's recorder: FSEvents says which folders changed, so only those are re-measured. When there is no usable FSEvents history, as on the first run, the recorder re-lists every folder a slice at a time. Whatever the 2-minute budget doesn't cover is saved and picked up on the next tick. `diskspace watch record` runs just that measurement step and reports how long it took.
+
 **Menu bar:** [`contrib/swiftbar/diskspace.5m.sh`](contrib/swiftbar/diskspace.5m.sh) is a [SwiftBar](https://github.com/swiftbar/SwiftBar)/xbar plugin that puts the free %, trend, days-to-full, and top growers in the macOS menu bar — it reads `diskspace --json trend`, so it needs no extra daemon.
 
 ### 9. Receipts ledger

@@ -281,36 +281,6 @@ pub fn scan_excluding_appdata_with_budget(
     scan_impl(root, rules, &excludes, budget)
 }
 
-pub fn scan_excluding_appdata_bounded(
-    root: &Path,
-    rules: &[Rule],
-    budget: &ScanBudget,
-) -> Result<ScanResult> {
-    budget.checkpoint()?;
-    let root = root.to_path_buf();
-    let rules = rules.to_vec();
-    let worker_budget = budget.clone();
-    let wait = budget
-        .remaining_duration()
-        .ok_or_else(|| anyhow::anyhow!("bounded scan requires a finite deadline"))?;
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    std::thread::spawn(move || {
-        let _ = tx.send(scan_excluding_appdata_with_budget(
-            &root,
-            &rules,
-            &worker_budget,
-        ));
-    });
-    rx.recv_timeout(wait).map_err(|e| match e {
-        std::sync::mpsc::RecvTimeoutError::Timeout => {
-            anyhow::anyhow!("scan budget exhausted before the filesystem scan completed")
-        }
-        std::sync::mpsc::RecvTimeoutError::Disconnected => {
-            anyhow::anyhow!("scan worker stopped before returning a result")
-        }
-    })?
-}
-
 /// Visit filesystem entries without letting a single wide directory bypass a
 /// finite work budget. Bounded production callers use a streaming serial DFS:
 /// `read_dir` yields one child per checkpoint and the stack retains only one
@@ -413,6 +383,82 @@ where
     Ok(())
 }
 
+/// Each rule's path pattern (with `~` expanded) and its category.
+fn rule_patterns(rules: &[Rule], home: &Path) -> Vec<(glob::Pattern, Category)> {
+    rules
+        .iter()
+        .filter_map(|r| {
+            let pattern_str = expand_home(&r.path_pattern, home);
+            glob::Pattern::new(&pattern_str)
+                .ok()
+                .map(|p| (p, category_from_str(&r.category)))
+        })
+        .collect()
+}
+
+/// A scan result built from folder sizes already measured elsewhere (the watch
+/// recorder's latest samples) without walking anything: only the folders a
+/// rule matches are kept, each re-`lstat`ed for its identity and times. A
+/// folder that is gone or has become a symlink is dropped.
+pub fn scan_from_measured(root: &Path, rules: &[Rule], measured: &[(PathBuf, u64)]) -> ScanResult {
+    let rule_map = rule_patterns(rules, &dirs_home());
+    let mut entries = Vec::new();
+    let mut category_totals: HashMap<String, u64> = HashMap::new();
+    for (path, bytes) in measured {
+        let Some((_, category)) = rule_map.iter().find(|(pat, _)| pat.matches_path(path)) else {
+            continue;
+        };
+        let Ok(md) = std::fs::symlink_metadata(path) else {
+            continue;
+        };
+        if md.file_type().is_symlink() {
+            continue;
+        }
+        #[cfg(unix)]
+        let (dev, ino, ctime) = {
+            use std::os::unix::fs::MetadataExt;
+            (
+                Some(md.dev()),
+                Some(md.ino()),
+                Some(ctime_nanos(md.ctime(), md.ctime_nsec())),
+            )
+        };
+        #[cfg(not(unix))]
+        let (dev, ino, ctime) = (None, None, None);
+        entries.push(ScannedEntry {
+            path: path.clone(),
+            size_bytes: *bytes,
+            category: category.clone(),
+            modified: system_time_to_dt(md.modified().ok()),
+            accessed: system_time_to_dt(md.accessed().ok()),
+            dev,
+            ino,
+            ctime,
+        });
+    }
+    let mut total_bytes = 0;
+    for entry in top_level_matched(&entries) {
+        *category_totals
+            .entry(entry.category.to_string())
+            .or_insert(0) += entry.size_bytes;
+        total_bytes += entry.size_bytes;
+    }
+    let scanned_at = Utc::now();
+    ScanResult {
+        scanned_at,
+        root: root.to_path_buf(),
+        entries,
+        total_bytes,
+        cloud_placeholder_bytes: 0,
+        category_totals,
+        schema: crate::core::series::SERIES_SCHEMA,
+        scan_id: format!("measured-{}", scanned_at.timestamp()),
+        metrics: None,
+        largest_dirs: Vec::new(),
+        dir_mtimes: HashMap::new(),
+    }
+}
+
 fn scan_impl(
     root: &Path,
     rules: &[Rule],
@@ -428,16 +474,7 @@ fn scan_impl(
     let mut dir_sizes: HashMap<PathBuf, u64> = HashMap::new();
     let mut dir_mtimes: HashMap<PathBuf, (i64, u64)> = HashMap::new();
 
-    // Build a map of rule path patterns to categories for fast lookup
-    let rule_map: Vec<(glob::Pattern, Category)> = rules
-        .iter()
-        .filter_map(|r| {
-            let pattern_str = expand_home(&r.path_pattern, &home);
-            glob::Pattern::new(&pattern_str)
-                .ok()
-                .map(|p| (p, category_from_str(&r.category)))
-        })
-        .collect();
+    let rule_map = rule_patterns(rules, &home);
 
     walk_entries(root, excludes, budget, |path, metadata| {
         if !metadata.is_file() && !metadata.is_dir() {
@@ -817,71 +854,6 @@ pub fn tick_with_budget(
     tick_in_with_budget(&profile::data_dir(), root, rules, prior, Utc::now(), budget)
 }
 
-/// Compute a tick in an isolated, state-free worker. The caller owns persistence
-/// after receiving a complete outcome, so a hard timeout cannot leave a series
-/// append without its corresponding tick state.
-pub fn measure_tick_bounded(
-    root: &Path,
-    rules: &[Rule],
-    prior: &TickState,
-    budget: &ScanBudget,
-) -> Result<TickOutcome> {
-    measure_tick_bounded_with_hooks(
-        &profile::data_dir(),
-        root,
-        rules,
-        prior,
-        budget,
-        || {},
-        || {},
-    )
-}
-
-fn measure_tick_bounded_with_hooks<B, A>(
-    base: &Path,
-    root: &Path,
-    rules: &[Rule],
-    prior: &TickState,
-    budget: &ScanBudget,
-    before_work: B,
-    after_work: A,
-) -> Result<TickOutcome>
-where
-    B: FnOnce() + Send + 'static,
-    A: FnOnce() + Send + 'static,
-{
-    budget.checkpoint()?;
-    let base = base.to_path_buf();
-    let root = root.to_path_buf();
-    let rules = rules.to_vec();
-    let prior = prior.clone();
-    let worker_budget = budget.clone();
-    let now = Utc::now();
-    let wait = budget
-        .remaining_duration()
-        .ok_or_else(|| anyhow::anyhow!("bounded tick requires a finite deadline"))?;
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    std::thread::spawn(move || {
-        before_work();
-        let outcome =
-            tick_in_with_budget_mode(&base, &root, &rules, &prior, now, &worker_budget, false);
-        after_work();
-        let _ = tx.send(outcome);
-    });
-    rx.recv_timeout(wait).map_err(|e| match e {
-        std::sync::mpsc::RecvTimeoutError::Timeout => {
-            anyhow::anyhow!("scan budget exhausted before the measurement tick completed")
-        }
-        std::sync::mpsc::RecvTimeoutError::Disconnected => {
-            anyhow::anyhow!("measurement worker stopped before returning a result")
-        }
-    })?
-}
-
-pub fn persist_tick_observations(outcome: &TickOutcome) -> Result<()> {
-    series_append_batch(&profile::data_dir(), &outcome.observations)
-}
-
 /// Crate-internal base-dir + clock seam for [`tick`], exposed to the `selfcheck`
 /// gate so it can drive a tick against a TEMP scratch tree + base with an
 /// injected `now` (G3 in-place growth, G7 cost budget) — never the real
@@ -917,34 +889,13 @@ fn tick_in_with_budget(
     now: DateTime<Utc>,
     budget: &ScanBudget,
 ) -> Result<TickOutcome> {
-    tick_in_with_budget_mode(base, root, rules, prior, now, budget, true)
-}
-
-fn tick_in_with_budget_mode(
-    base: &Path,
-    root: &Path,
-    rules: &[Rule],
-    prior: &TickState,
-    now: DateTime<Utc>,
-    budget: &ScanBudget,
-    persist_series: bool,
-) -> Result<TickOutcome> {
     budget.checkpoint()?;
     // The current whole-volume free bytes — used ONLY for the advisory note.
     let now_df_free = history_free_bytes(root);
 
     // --- Daily true-up: a full walk re-anchors everything. ----------------
     if now.signed_duration_since(prior.last_full_walk) >= Duration::hours(24) {
-        return full_true_up(
-            base,
-            root,
-            rules,
-            prior,
-            now,
-            now_df_free,
-            budget,
-            persist_series,
-        );
+        return full_true_up(base, root, rules, prior, now, now_df_free, budget);
     }
 
     // --- Incremental path: Tier A (churn walk) + Tier B (re-stat). ---------
@@ -1003,9 +954,7 @@ fn tick_in_with_budget_mode(
 
     // Persist the observations under one batch lock (best-effort but propagate
     // a hard write error so the caller knows the tick didn't fully record).
-    if persist_series {
-        series_append_batch(base, &observations)?;
-    }
+    series_append_batch(base, &observations)?;
 
     let next_state = TickState {
         schema: TICK_STATE_SCHEMA,
@@ -1025,7 +974,6 @@ fn tick_in_with_budget_mode(
 
 /// Daily true-up: run the full `scan()`, emit `Source::Full` for every matched
 /// entry, rebuild the registry + dir-mtime cache, reset `last_full_walk`.
-#[allow(clippy::too_many_arguments)]
 fn full_true_up(
     base: &Path,
     root: &Path,
@@ -1034,7 +982,6 @@ fn full_true_up(
     now: DateTime<Utc>,
     now_df_free: Option<u64>,
     budget: &ScanBudget,
-    persist_series: bool,
 ) -> Result<TickOutcome> {
     // `tick` is the background watch scanner. Its daily true-up must preserve
     // the same app-container pruning as the incremental and auto-reclaim paths.
@@ -1071,9 +1018,7 @@ fn full_true_up(
     let next_dir_mtimes = result.dir_mtimes.clone();
 
     budget.checkpoint()?;
-    if persist_series {
-        series_append_batch(base, &observations)?;
-    }
+    series_append_batch(base, &observations)?;
 
     let next_state = TickState {
         schema: TICK_STATE_SCHEMA,
@@ -2112,60 +2057,6 @@ mod tests {
 
         assert!(err.to_string().contains("scan budget exhausted"));
         assert!(!base.join("series.jsonl").exists());
-    }
-
-    #[test]
-    fn hard_deadline_returns_while_worker_is_blocked_and_never_publishes_later() {
-        let tmp = TickTmp::new("hard-deadline-worker");
-        let base = tmp.base();
-        let tree = tmp.tree();
-        write_bytes(&tree.join("artifact.bin"), 8192);
-        std::fs::create_dir_all(&base).unwrap();
-        let series = base.join("series.jsonl");
-        let tick_state = base.join("tick_state.json");
-        std::fs::write(&series, b"existing-series\n").unwrap();
-        std::fs::write(&tick_state, b"existing-tick-state\n").unwrap();
-
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let worker_barrier = barrier.clone();
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let budget = ScanBudget::for_duration(
-            StdDuration::from_millis(25),
-            u64::MAX,
-            ScanParallelism::Serial,
-        );
-        let started = Instant::now();
-
-        let err = measure_tick_bounded_with_hooks(
-            &base,
-            &tree,
-            &[],
-            &TickState::default(),
-            &budget,
-            move || {
-                worker_barrier.wait();
-            },
-            move || {
-                let _ = done_tx.send(());
-            },
-        )
-        .unwrap_err();
-
-        assert!(started.elapsed() < StdDuration::from_secs(1));
-        assert!(err.to_string().contains("scan budget exhausted"));
-        assert_eq!(std::fs::read(&series).unwrap(), b"existing-series\n");
-        assert_eq!(
-            std::fs::read(&tick_state).unwrap(),
-            b"existing-tick-state\n"
-        );
-
-        barrier.wait();
-        done_rx.recv_timeout(StdDuration::from_secs(2)).unwrap();
-        assert_eq!(std::fs::read(&series).unwrap(), b"existing-series\n");
-        assert_eq!(
-            std::fs::read(&tick_state).unwrap(),
-            b"existing-tick-state\n"
-        );
     }
 
     #[test]
