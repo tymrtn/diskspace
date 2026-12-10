@@ -1,3 +1,4 @@
+pub mod advise;
 pub mod airlock_store;
 pub mod autoclean;
 pub mod bundle;
@@ -12,8 +13,11 @@ pub mod git_prune;
 pub mod grant;
 #[cfg(target_os = "macos")]
 pub mod growth;
+#[cfg(target_os = "macos")]
+pub mod health;
 pub mod history;
 pub mod metrics;
+pub mod models;
 pub mod process;
 pub mod repack;
 pub mod rules;

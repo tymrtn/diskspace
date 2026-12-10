@@ -216,6 +216,13 @@ enum Commands {
         #[arg(long, hide = true)]
         from_notification: bool,
     },
+    /// One ranked list of what to do about disk space: size, how safe, and the
+    /// exact command for each finding (read-only)
+    Advise {
+        /// Findings to show (default: 10)
+        #[arg(long, default_value = "10")]
+        top: usize,
+    },
     /// Container and VM disks (OrbStack, Docker Desktop, Colima, Podman,
     /// Claude's VM): real size, running or not, last use, and what to do
     Vm {
@@ -531,6 +538,7 @@ fn main() -> Result<()> {
             classes,
             from_notification,
         }) => commands::autoclean::run(classes, from_notification, &ctx),
+        Some(Commands::Advise { top }) => commands::advise::run(top, &ctx),
         Some(Commands::Vm { action }) => match action {
             None => commands::vm::show(&ctx),
             Some(VmAction::Delete { engine }) => commands::vm::delete(engine, &ctx),

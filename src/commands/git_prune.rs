@@ -324,6 +324,43 @@ pub fn scan(roots: Vec<PathBuf>, save: bool, ctx: &Context) -> Result<()> {
     print_inventory(&inventory, None, Some(started.elapsed()), ctx)
 }
 
+/// What the saved plan (`diskspace git plan`) would still remove outside
+/// agent scratch, and when it was saved. `None` when no plan was saved.
+pub struct SavedPlan {
+    pub saved: std::time::SystemTime,
+    pub worktrees: Vec<(PathBuf, Option<u64>)>,
+    pub branches: usize,
+}
+
+pub fn saved_plan() -> Result<Option<SavedPlan>> {
+    let path = plan_path();
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("reading {path:?}")),
+    };
+    let plan: Plan = serde_json::from_slice(&bytes).context("reading Git prune plan")?;
+    ensure!(
+        plan.version == PLAN_VERSION,
+        "unsupported Git prune plan version; run `diskspace git plan` again"
+    );
+    let repos = &plan.inventory.repos;
+    Ok(Some(SavedPlan {
+        saved: fs::metadata(&path)?.modified()?,
+        worktrees: repos
+            .iter()
+            .flat_map(|repo| &repo.worktrees)
+            .filter(|worktree| worktree.reasons.is_empty() && !worktree.scratch)
+            .map(|worktree| (worktree.path.clone(), worktree.bytes))
+            .collect(),
+        branches: repos
+            .iter()
+            .flat_map(|repo| &repo.branches)
+            .filter(|branch| branch.reasons.is_empty())
+            .count(),
+    }))
+}
+
 pub fn prune(ctx: &Context) -> Result<()> {
     let path = plan_path();
     let bytes = fs::read(&path)

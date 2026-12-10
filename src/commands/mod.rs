@@ -1,3 +1,4 @@
+pub mod advise;
 pub mod agent_surface;
 pub mod airlock;
 pub mod apply;

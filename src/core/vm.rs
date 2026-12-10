@@ -353,6 +353,11 @@ fn finding(engine: &Engine, idle_days: u64, has: &dyn Fn(&str, &[&str]) -> bool)
         safety: Safety::Info,
         why: String::new(),
         actions: Vec::new(),
+        items: vec![crate::core::finding::Item {
+            path: engine.path.clone(),
+            bytes: engine.bytes,
+            note: None,
+        }],
         score: 0.0,
     };
     if engine.running {

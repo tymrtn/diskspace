@@ -393,7 +393,7 @@ fn recovery_risk_rank(recovery_class: &str) -> u8 {
 
 /// The recovery class for a candidate, read from its consequence contract (set
 /// during enrichment) or its raw consequences. Empty string when unspecified.
-fn candidate_recovery_class(c: &Candidate) -> &str {
+pub(crate) fn candidate_recovery_class(c: &Candidate) -> &str {
     if let Some(contract) = &c.consequence_contract {
         return contract.recovery_class.as_str();
     }

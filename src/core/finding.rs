@@ -57,7 +57,18 @@ pub struct Finding {
     pub safety: Safety,
     pub why: String,
     pub actions: Vec<Action>,
+    /// The paths behind the total, largest first, for agents and reviews.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<Item>,
     /// Ranking weight; higher comes first.
     #[serde(default)]
     pub score: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Item {
+    pub path: std::path::PathBuf,
+    pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
