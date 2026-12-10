@@ -19,6 +19,11 @@ use super::velocity::{self, Grower, GrowthOutcome, Sample};
 
 /// How long one tick may spend replaying the journal.
 const REPLAY_TIMEOUT: Duration = Duration::from_secs(15);
+/// A cursor older than this (the Mac slept, or the watch was off for days)
+/// would make fseventsd read back that whole stretch of its journal. Jump to
+/// the journal head instead and re-measure the tracked folders, which the
+/// shared budget bounds.
+const MAX_REPLAY_GAP_SECS: i64 = 3_600;
 /// A folder whose walk would visit more entries than this is split: its
 /// children become the folders instead, so one huge tree (a synced code folder)
 /// cannot eat the shared watch budget every tick.
@@ -118,6 +123,10 @@ pub struct GrowthState {
     /// FSEvents id to resume the replay from. `None` until the first tick.
     #[serde(default)]
     pub last_event_id: Option<u64>,
+    /// When the cursor last moved (unix seconds). `None` on state written
+    /// before this field existed, which counts as too old to replay from.
+    #[serde(default)]
+    pub last_replay_at: Option<i64>,
     /// Folders changed but not yet re-measured (the budget ran out).
     #[serde(default)]
     pub pending: BTreeSet<PathBuf>,
@@ -173,6 +182,11 @@ pub fn poll_changes(
     let replay = fsevents::replay_since(roots, excludes, since, REPLAY_TIMEOUT, sink)?;
     *cursor = Some(replay.resume_from);
     Ok(replay.complete)
+}
+
+/// True when the cursor is too old to replay from (see [`MAX_REPLAY_GAP_SECS`]).
+fn replay_gap_exceeded(last_replay_at: Option<i64>, now: i64) -> bool {
+    last_replay_at.is_none_or(|at| now - at > MAX_REPLAY_GAP_SECS)
 }
 
 /// The watched folder a changed path belongs to, or `None` when the change has
@@ -532,6 +546,16 @@ pub fn tick(
     }
     let replay_complete = if started && state.last_event_id.is_some() {
         true
+    } else if state.last_event_id.is_some() && replay_gap_exceeded(state.last_replay_at, now) {
+        state.last_event_id = Some(fsevents::current_event_id());
+        let GrowthState {
+            pending,
+            splits,
+            samples,
+            ..
+        } = &mut state;
+        queue_change(&cfg.roots, splits, samples, pending, Change::RescanAll);
+        false
     } else {
         let GrowthState {
             last_event_id,
@@ -547,6 +571,7 @@ pub fn tick(
             &mut |change| queue_change(&cfg.roots, splits, samples, pending, change),
         )?
     };
+    state.last_replay_at = Some(now);
     // Cursor and pending folders land together, so a tick killed while
     // measuring loses no changes.
     save_state(&cfg.state_file, &state)?;
@@ -1071,7 +1096,8 @@ mod tests {
             }
         };
 
-        assert!(tick(&cfg, &budget(), 0, None).unwrap().started);
+        let first = tick(&cfg, &budget(), chrono::Utc::now().timestamp(), None).unwrap();
+        assert!(first.started);
         fs::write(a.join("1.bin"), vec![0u8; 4096]).unwrap();
         fs::write(b.join("1.bin"), vec![0u8; 4096]).unwrap();
         let out = tick_until(&|o| o.measured.contains(&b));
@@ -1088,6 +1114,51 @@ mod tests {
         let state = load_state(&cfg.state_file).unwrap();
         assert!(state.samples.contains_key(&b), "b keeps its earlier sample");
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn replay_gap_counts_missing_and_old_cursors_as_too_old() {
+        assert!(replay_gap_exceeded(None, 10));
+        assert!(!replay_gap_exceeded(Some(10), 10 + MAX_REPLAY_GAP_SECS));
+        assert!(replay_gap_exceeded(Some(10), 11 + MAX_REPLAY_GAP_SECS));
+        // A clock that moved backwards is not a gap.
+        assert!(!replay_gap_exceeded(Some(100), 50));
+    }
+
+    /// A cursor from days ago must not make fseventsd read back days of
+    /// history: the tick jumps to the head and re-measures tracked folders.
+    #[test]
+    fn old_cursor_jumps_to_the_head_instead_of_replaying_history() {
+        let home = temp_root("old-cursor");
+        let a = home.join(".hermes/a");
+        fs::create_dir_all(&a).unwrap();
+        let mut cfg = GrowthConfig::for_home(&home);
+        cfg.roots.retain(|root| root.path == home);
+        let now = chrono::Utc::now().timestamp();
+        save_state(
+            &cfg.state_file,
+            &GrowthState {
+                last_event_id: Some(1),
+                last_replay_at: Some(now - 3 * DAY),
+                samples: [(a.clone(), vec![s(now - 3 * DAY, 0)])].into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let head = fsevents::current_event_id();
+
+        let started = std::time::Instant::now();
+        let out = tick(&cfg, &ScanBudget::for_work(1_000), now, None).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "an old cursor must not trigger a long replay"
+        );
+        assert!(!out.replay_complete);
+        assert!(out.measured.contains(&a), "{out:?}");
+        let saved = load_state(&cfg.state_file).unwrap();
+        assert!(saved.last_event_id.unwrap() >= head);
+        assert_eq!(saved.last_replay_at, Some(now));
+        fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]
