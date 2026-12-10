@@ -41,6 +41,9 @@ All notable changes to `diskspace` are recorded here. Dates are `YYYY-MM-DD`.
 
 ### Fixed
 
+- `detect`, `doctor`, `reclaim`, `check` and `airlock` re-read the whole
+  growth history once per candidate. On a long-lived install that took tens
+  of minutes. They now read it once per run.
 - A watch that was off or asleep for days asked fseventsd to replay days of
   journal on its next tick. A cursor over an hour old now jumps to the
   journal head, and the tick re-measures tracked folders within its budget.

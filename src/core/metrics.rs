@@ -213,22 +213,37 @@ pub(crate) fn compute_metrics_in(
     _prof: &profile::Profile,
     now: DateTime<Utc>,
 ) -> Result<Metrics> {
-    let df = read_df_series_in(base)?;
-    let series = series::read_all_in_pub(base)?;
-    let hist = history::read_all_in_pub(base)?;
+    Ok(MetricLogs::load_in(base)?.metrics_for(path, now))
+}
 
-    let (burn_rate, days_to_full) = burn_rate_and_days_to_full(&df);
-    let regrowth = regrowth_slope(path, &series, &hist);
-    let staleness = staleness_days(path, &series, now);
-    let confidence = metric_confidence(path, &series);
+/// The three logs metrics read. Load them once and share them across paths:
+/// the series log grows every watch tick, and rereading it per candidate made
+/// `detect` take half an hour on a long-lived install.
+pub(crate) struct MetricLogs {
+    df: Vec<DfSample>,
+    series: Vec<Observation>,
+    hist: Vec<history::Entry>,
+}
 
-    Ok(Metrics {
-        burn_rate_bytes_per_day: burn_rate,
-        days_to_full,
-        regrowth_slope_bytes_per_day: regrowth,
-        staleness_days: staleness,
-        metric_confidence: confidence,
-    })
+impl MetricLogs {
+    pub(crate) fn load_in(base: &Path) -> Result<Self> {
+        Ok(Self {
+            df: read_df_series_in(base)?,
+            series: series::read_all_in_pub(base)?,
+            hist: history::read_all_in_pub(base)?,
+        })
+    }
+
+    pub(crate) fn metrics_for(&self, path: &Path, now: DateTime<Utc>) -> Metrics {
+        let (burn_rate, days_to_full) = burn_rate_and_days_to_full(&self.df);
+        Metrics {
+            burn_rate_bytes_per_day: burn_rate,
+            days_to_full,
+            regrowth_slope_bytes_per_day: regrowth_slope(path, &self.series, &self.hist),
+            staleness_days: staleness_days(path, &self.series, now),
+            metric_confidence: metric_confidence(path, &self.series),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1088,6 +1103,18 @@ mod tests {
         );
         assert_eq!(m.staleness_days, Some(3), "last obs day 7 vs now day 10");
         assert!(m.metric_confidence > 0.0, "confidence from 3 Full samples");
+
+        // Logs loaded once give every path what a fresh read would.
+        let logs = MetricLogs::load_in(base.path()).unwrap();
+        for path in ["/p", "/elsewhere"] {
+            let path = PathBuf::from(path);
+            let fresh = compute_metrics_in(base.path(), &path, &prof, now).unwrap();
+            let shared = logs.metrics_for(&path, now);
+            assert_eq!(
+                serde_json::to_value(&shared).unwrap(),
+                serde_json::to_value(&fresh).unwrap()
+            );
+        }
     }
 
     // -----------------------------------------------------------------------

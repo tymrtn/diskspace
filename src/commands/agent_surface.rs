@@ -13,7 +13,7 @@
 //!
 //! ## Scope fence
 //!
-//! These helpers are PURELY ADVISORY. `enrich_candidate` writes only the new
+//! These helpers are PURELY ADVISORY. `enrich_candidate_with` writes only the new
 //! additive fields on `Candidate`; it never touches `size_bytes`, `confidence`,
 //! or anything `Candidate::score` reads, and it is never called from the
 //! pressure-test gate. Measurement can never reorder candidates or flip `safe`.
@@ -24,8 +24,6 @@
 use crate::core::candidate::{Candidate, ConsequenceContract};
 use crate::core::metrics;
 use crate::core::rules::{Consequences, Rule};
-use crate::profile::Profile;
-use std::path::Path;
 
 /// Build the agent-facing [`ConsequenceContract`] from a rule's [`Consequences`].
 ///
@@ -66,24 +64,20 @@ pub fn reference_url(rule_id: &str, rule_url: Option<&str>) -> String {
 
 /// Enrich a candidate in place with the three agent-surface fields:
 /// `reference_url`, `consequence_contract` (derived from `c.consequences`), and
-/// advisory `metrics` (best-effort `compute_metrics(...).ok()`).
+/// advisory `metrics` for the candidate's path.
 ///
 /// ADVISORY ONLY: this never mutates `size_bytes` / `confidence` and is never
 /// part of the pressure-test path, so it cannot influence ranking or the gate.
 ///
-/// PERF: `compute_metrics` reads the append-only df/series/history logs per call.
-/// For the candidate set (tens, not the 589k-entry scan cache) this is
-/// acceptable; we keep it best-effort and swallow errors with `.ok()`.
-pub fn enrich_candidate(c: &mut Candidate, rule: &Rule, prof: &Profile) {
-    enrich_candidate_in(c, rule, prof, &crate::profile::data_dir());
-}
-
-/// Base-dir seam for [`enrich_candidate`] so tests can run enrichment against a
-/// hermetic tempdir. The real data dir carries whole-volume df samples (written
-/// by every watch tick), and burn-rate is path-independent — so an unseamed
-/// "path with no series has no signal" test goes red on any machine where the
-/// watch agent has ever run.
-pub(crate) fn enrich_candidate_in(c: &mut Candidate, rule: &Rule, prof: &Profile, base: &Path) {
+/// PERF: load the append-only df/series/history logs once per candidate set
+/// with [`metrics::MetricLogs::load_in`] and pass them to every call; the
+/// series log grows every watch tick. Best-effort: `None` (unreadable logs)
+/// means no metrics.
+pub(crate) fn enrich_candidate_with(
+    c: &mut Candidate,
+    rule: &Rule,
+    logs: Option<&metrics::MetricLogs>,
+) {
     let url = reference_url(&rule.id, rule.reference_url.as_deref());
 
     c.consequence_contract = c
@@ -97,8 +91,8 @@ pub(crate) fn enrich_candidate_in(c: &mut Candidate, rule: &Rule, prof: &Profile
     // hard 0% as "measured and nil" rather than "no data". Dropping it to `None`
     // (the field is `skip_serializing_if = "Option::is_none"`) makes the JSON OMIT
     // `metrics` entirely, the honest "metrics_available: false" signal.
-    c.metrics = metrics::compute_metrics_in(base, &c.path, prof, chrono::Utc::now())
-        .ok()
+    c.metrics = logs
+        .map(|logs| logs.metrics_for(&c.path, chrono::Utc::now()))
         .filter(|m| !m.has_no_signal());
     c.reference_url = Some(url);
 }
@@ -215,11 +209,10 @@ mod tests {
 
     #[test]
     fn enrich_populates_contract_and_reference_url() {
-        let prof = Profile::default();
         let mut c = candidate("/tmp/does-not-matter", Some(cons("redownload")));
         let rule = rule_with("rule", None, Some(cons("redownload")));
 
-        enrich_candidate(&mut c, &rule, &prof);
+        enrich_candidate_with(&mut c, &rule, None);
 
         // reference_url is always set.
         assert!(c.reference_url.is_some());
@@ -234,9 +227,8 @@ mod tests {
         assert_eq!(k.recovery_class, "redownload");
         assert_eq!(k.impact, "rebuilt on next run");
 
-        // metrics is best-effort: Option, may be Some(default) or None — but the
-        // call must not panic and must leave the field a valid Option.
-        let _ = c.metrics; // presence is environment-dependent; no assertion on value
+        // Without logs there is nothing to measure from.
+        assert!(c.metrics.is_none());
     }
 
     #[test]
@@ -253,7 +245,6 @@ mod tests {
             chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
         ));
         std::fs::create_dir_all(&base).unwrap();
-        let prof = Profile::default();
         // A path that has certainly never been observed in any series.
         let mut c = candidate(
             "/tmp/diskspace-no-series-ever-3f9a2c/never",
@@ -261,7 +252,8 @@ mod tests {
         );
         let rule = rule_with("rule", None, Some(cons("redownload")));
 
-        enrich_candidate_in(&mut c, &rule, &prof, &base);
+        let logs = metrics::MetricLogs::load_in(&base).unwrap();
+        enrich_candidate_with(&mut c, &rule, Some(&logs));
         let _ = std::fs::remove_dir_all(&base);
 
         // The metrics field is omitted on serialize (skip_serializing_if = is_none),
@@ -299,11 +291,10 @@ mod tests {
 
     #[test]
     fn enrich_leaves_contract_none_when_no_consequences() {
-        let prof = Profile::default();
         let mut c = candidate("/tmp/no-cons", None);
         let rule = rule_with("rule", None, None);
 
-        enrich_candidate(&mut c, &rule, &prof);
+        enrich_candidate_with(&mut c, &rule, None);
 
         assert!(
             c.consequence_contract.is_none(),
@@ -317,14 +308,13 @@ mod tests {
     fn enrich_does_not_change_score_inputs() {
         // ADVISORY-ONLY guarantee at the value level: enrichment must not touch
         // size_bytes or confidence (the only score() inputs).
-        let prof = Profile::default();
         let mut c = candidate("/tmp/x", Some(cons("rebuild")));
         let before_size = c.size_bytes;
         let before_conf = c.confidence;
         let before_score = c.score();
         let rule = rule_with("rule", None, Some(cons("rebuild")));
 
-        enrich_candidate(&mut c, &rule, &prof);
+        enrich_candidate_with(&mut c, &rule, None);
 
         assert_eq!(c.size_bytes, before_size);
         assert_eq!(c.confidence, before_conf);

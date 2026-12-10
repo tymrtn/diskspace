@@ -190,6 +190,8 @@ fn build_candidates(
 ) -> Vec<Candidate> {
     let mut candidates: Vec<Candidate> = Vec::new();
     let home_path = Path::new(home);
+    // Read the metric logs once, and only when something matched.
+    let logs = std::cell::OnceCell::new();
 
     for rule in rules {
         let pattern_str = crate::core::scanner::expand_home(&rule.path_pattern, home_path);
@@ -315,7 +317,14 @@ fn build_candidates(
             // Agent-surface enrichment: attach reference_url, consequence
             // contract, and advisory metrics. Purely additive / advisory — it
             // never touches the score() inputs, so ranking stays unaffected.
-            crate::commands::agent_surface::enrich_candidate(&mut candidate, rule, prof);
+            let logs = logs.get_or_init(|| {
+                crate::core::metrics::MetricLogs::load_in(&crate::profile::data_dir()).ok()
+            });
+            crate::commands::agent_surface::enrich_candidate_with(
+                &mut candidate,
+                rule,
+                logs.as_ref(),
+            );
 
             candidates.push(candidate);
         }
