@@ -18,6 +18,7 @@ pub mod health;
 pub mod history;
 pub mod metrics;
 pub mod models;
+pub mod notify;
 pub mod process;
 pub mod repack;
 pub mod rules;

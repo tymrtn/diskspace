@@ -22,16 +22,56 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Raw bytes of the bundled icon — see assets/icon/AppIcon.icns.
-const APP_ICON_ICNS: &[u8] = include_bytes!("../../assets/icon/AppIcon.icns");
+pub(crate) const APP_ICON_ICNS: &[u8] = include_bytes!("../../assets/icon/AppIcon.icns");
 
 const BUNDLE_NAME: &str = "DiskspaceWatch.app";
 const BUNDLE_EXECUTABLE: &str = "DiskspaceWatch";
 const BUNDLE_IDENTIFIER: &str = "com.tymrtn.diskspace.watch";
 
+/// How the outer bundle is signed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Signing {
+    /// A Developer ID identity from the keychain when there is one, else ad hoc.
+    Preferred,
+    /// Ad hoc only; never looks in the keychain. For throwaway builds.
+    AdHoc,
+}
+
+/// The native notification helper to build inside the bundle.
+pub struct HelperSpec<'a> {
+    pub bundle_id: &'a str,
+    pub state_dir: Option<&'a Path>,
+    pub dry_run: bool,
+}
+
+pub struct Built {
+    /// What the launchd plist calls.
+    pub exe: PathBuf,
+    /// The helper executable, or why it could not be built (notifications
+    /// then fall back to plain text).
+    pub helper: std::result::Result<PathBuf, String>,
+}
+
 /// Build (or refresh) the watch app bundle. Returns the absolute path to the
 /// executable inside the bundle, which is what the launchd plist should call.
-pub fn ensure_bundle() -> Result<PathBuf> {
-    let bundle_root = bundle_root_path()?;
+pub fn ensure_bundle() -> Result<Built> {
+    ensure_bundle_at(
+        &bundle_root_path()?,
+        Signing::Preferred,
+        &HelperSpec {
+            bundle_id: crate::core::notify::HELPER_BUNDLE_ID,
+            state_dir: None,
+            dry_run: false,
+        },
+    )
+}
+
+/// [`ensure_bundle`] at any path, e.g. a temp folder for a preview.
+pub fn ensure_bundle_at(
+    bundle_root: &Path,
+    signing: Signing,
+    helper: &HelperSpec,
+) -> Result<Built> {
     let contents = bundle_root.join("Contents");
     let macos_dir = contents.join("MacOS");
     let resources_dir = contents.join("Resources");
@@ -60,6 +100,18 @@ pub fn ensure_bundle() -> Result<PathBuf> {
         .with_context(|| format!("copying {} -> {}", src_bin.display(), dst_bin.display()))?;
     set_executable(&dst_bin)?;
 
+    // The helper goes in before the outer signature, which seals it.
+    let helper = crate::core::notify::build_helper(
+        bundle_root,
+        helper.bundle_id,
+        &crate::core::notify::HelperConfig {
+            cli: dst_bin.clone(),
+            state_dir: helper.state_dir.map(Path::to_path_buf),
+            dry_run: helper.dry_run,
+        },
+    )
+    .map_err(|error| format!("{error:#}"));
+
     // Sign the bundle so macOS Gatekeeper has something to validate.
     // Preference order:
     //   1. A "Developer ID Application" identity from the keychain (best —
@@ -71,9 +123,15 @@ pub fn ensure_bundle() -> Result<PathBuf> {
     //      (the case on most end-user machines). Ad-hoc is valid but
     //      Gatekeeper will still reject the bundle for interactive
     //      launches — launchd doesn't care, which is what we need.
-    let _ = sign_bundle(&bundle_root);
+    let _ = match signing {
+        Signing::Preferred => sign_bundle(bundle_root),
+        Signing::AdHoc => adhoc_sign(bundle_root),
+    };
 
-    Ok(dst_bin)
+    Ok(Built {
+        exe: dst_bin,
+        helper,
+    })
 }
 
 /// Sign the bundle. Prefers Developer ID Application from the keychain,

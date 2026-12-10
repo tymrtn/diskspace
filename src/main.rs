@@ -216,6 +216,19 @@ enum Commands {
         #[arg(long, hide = true)]
         from_notification: bool,
     },
+    /// Run a notification button (called by the notification helper)
+    #[command(hide = true)]
+    NotifyAction {
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        action: String,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        /// Log the choice; run nothing
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// One ranked list of what to do about disk space: size, how safe, and the
     /// exact command for each finding (read-only)
     Advise {
@@ -337,6 +350,12 @@ enum WatchAction {
     Status,
     /// Run one disk-pressure check (called by launchd; you can also run it by hand)
     Run,
+    /// Build a throwaway watch bundle in DIR and post one real notification
+    /// with this Mac's top findings; its buttons only log what they would do
+    Preview {
+        #[arg(long, value_name = "DIR")]
+        bundle_dir: PathBuf,
+    },
 }
 
 #[cfg(target_os = "macos")]
@@ -539,6 +558,12 @@ fn main() -> Result<()> {
             from_notification,
         }) => commands::autoclean::run(classes, from_notification, &ctx),
         Some(Commands::Advise { top }) => commands::advise::run(top, &ctx),
+        Some(Commands::NotifyAction {
+            id,
+            action,
+            state_dir,
+            dry_run,
+        }) => commands::notify_cmd::action(&id, &action, state_dir, dry_run, &ctx),
         Some(Commands::Vm { action }) => match action {
             None => commands::vm::show(&ctx),
             Some(VmAction::Delete { engine }) => commands::vm::delete(engine, &ctx),
@@ -553,6 +578,7 @@ fn main() -> Result<()> {
             WatchAction::Uninstall => commands::watch::uninstall(&ctx),
             WatchAction::Status => commands::watch::status(&ctx),
             WatchAction::Run => commands::watch::run(&ctx),
+            WatchAction::Preview { bundle_dir } => commands::notify_cmd::preview(&bundle_dir, &ctx),
         },
         #[cfg(target_os = "macos")]
         Some(Commands::Tmp { action }) => match action {

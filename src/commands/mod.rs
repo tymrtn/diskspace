@@ -12,6 +12,7 @@ pub mod git_prune;
 pub mod grant_cmd;
 pub mod guard;
 pub mod hunt;
+pub mod notify_cmd;
 pub mod plan;
 pub mod profile_cmd;
 pub mod purge;

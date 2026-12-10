@@ -14,9 +14,15 @@
 //!     days-to-full; a projection under 30 days sends a once-a-day forecast
 //!     alert (the slow-slide early warning), recommending `diskspace trend`.
 //!
+//! Below the soft threshold the tick first clears the safe classes switched on
+//! in the profile (idle agent scratch and old agent tmp by default), at most
+//! once per [`AUTOCLEAN_MIN_INTERVAL_SECS`], with a receipt for each. Its
+//! notification then says what it cleared and offers buttons for what is left
+//! (see [`crate::core::notify`]).
+//!
 //! Notification dedup: state file at `~/.diskspace/watch_state.json` tracks
-//! the last-notified level. We re-notify only when the level changes (so the
-//! user doesn't get pinged every 5 minutes if their disk stays at 7% free).
+//! the last-notified level and drives the re-nag cadence; the notification
+//! store adds snooze and a minimum gap between notices.
 
 use anyhow::{Context as _, Result};
 use console::Style;
@@ -25,12 +31,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::commands::advise;
+use crate::core::advise::Report;
+use crate::core::autoclean::{self, ClassOutcome, SafeClass, Trigger};
 use crate::core::bundle;
 use crate::core::metrics::{self, DfSample};
+use crate::core::notify::{self, Notice, Poster};
 use crate::core::rules;
 use crate::core::scanner;
 use crate::core::velocity;
-use crate::output::Context;
+use crate::output::{format_bytes, Context};
 use crate::profile;
 
 const PLIST_LABEL: &str = "com.tymrtn.diskspace.watch";
@@ -96,6 +106,10 @@ const TRUEUP_RETRY_BACKOFF_SECS: i64 = 6 * 60 * 60;
 /// projection stays under the threshold. (Threshold alerts own the fast cadence.)
 const TREND_RENOTIFY_SECS: i64 = 86_400; // 24 h
 
+/// Fewest seconds between two passes of the safe-class auto-clean. Each pass
+/// runs `git status` in every idle scratch worktree, so it is not free.
+const AUTOCLEAN_MIN_INTERVAL_SECS: i64 = 1800; // 30 min
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Level {
@@ -131,6 +145,9 @@ struct WatchState {
     /// bounded window from consuming 5 seconds on every five-minute tick.
     #[serde(default)]
     last_trueup_failure_ts: Option<chrono::DateTime<chrono::Utc>>,
+    /// When the safe-class auto-clean last ran, for its rate limit. serde-default.
+    #[serde(default)]
+    last_autoclean_ts: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// Pure notify decision: should this tick deliver a notification?
@@ -243,11 +260,145 @@ fn is_autoreclaim_safe(confidence: f32, recovery: Option<&str>) -> bool {
         && matches!(recovery, Some(r) if AUTORECLAIM_SAFE_RECOVERY.contains(&r))
 }
 
+/// Pure gate for the safe-class auto-clean: below the soft threshold, with at
+/// least one class switched on, at most once per interval.
+fn should_autoclean(
+    classes: &[SafeClass],
+    level: Level,
+    last_autoclean_ts: Option<chrono::DateTime<chrono::Utc>>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    if classes.is_empty() || level == Level::Ok {
+        return false;
+    }
+    match last_autoclean_ts {
+        Some(t) => (now - t).num_seconds() >= AUTOCLEAN_MIN_INTERVAL_SECS,
+        None => true,
+    }
+}
+
+/// What a tick does beyond its own state files. Tests swap all three so a
+/// tick never deletes or posts anything real.
+struct Effects<'a> {
+    clean: &'a dyn Fn(&[SafeClass], &autoclean::Env) -> Vec<ClassOutcome>,
+    advise: &'a dyn Fn(Option<&[ClassOutcome]>, &autoclean::Env) -> Report,
+    poster: &'a dyn Poster,
+}
+
+/// What became of a notice this tick.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum Posted {
+    Held(notify::Gate),
+    Sent(notify::Delivered),
+}
+
+/// Check snooze and the minimum gap first, so a held notice costs nothing,
+/// then build the notice, save its record (a click is checked against it) and
+/// post it.
+fn post(
+    dir: &Path,
+    now: i64,
+    critical: bool,
+    poster: &dyn Poster,
+    build: impl FnOnce() -> (Notice, Option<Report>),
+) -> Result<Posted> {
+    let mut store = notify::Store::load(dir)?;
+    let gate = notify::gate(&store, now, critical);
+    if gate != notify::Gate::Post {
+        return Ok(Posted::Held(gate));
+    }
+    let (notice, report) = build();
+    match &report {
+        Some(report) => store.remember(&notice, report, now)?,
+        None => anyhow::ensure!(
+            notice.actions.is_empty(),
+            "a notice with buttons needs its report"
+        ),
+    }
+    store.last_posted = Some(now);
+    store.save(dir)?;
+    Ok(Posted::Sent(notify::deliver(&notice, poster)?))
+}
+
+/// The threshold notice: what the tick cleared on its own, how full the disk
+/// is, and, below the soft threshold, buttons for what is left.
+fn level_notice(
+    id: String,
+    level: Level,
+    pct_free: f32,
+    free_bytes: u64,
+    cleaned: &[ClassOutcome],
+    report: Option<&Report>,
+) -> Notice {
+    let freed: u64 = cleaned.iter().map(ClassOutcome::removed_bytes).sum();
+    let free = format_bytes(free_bytes);
+    let title = match level {
+        Level::Urgent if pct_free < notify::CRITICAL_PCT_FREE => {
+            "diskspace — disk critically full".to_owned()
+        }
+        Level::Urgent => "diskspace — disk is full".to_owned(),
+        Level::Soft => "diskspace — disk getting low".to_owned(),
+        Level::Ok if freed > 0 => format!("diskspace — cleared {}", format_bytes(freed)),
+        Level::Ok => "diskspace — disk recovered".to_owned(),
+    };
+    let mut lead = String::new();
+    if freed > 0 {
+        let classes: Vec<&str> = cleaned
+            .iter()
+            .filter(|outcome| outcome.removed_bytes() > 0)
+            .map(|outcome| outcome.class.label())
+            .collect();
+        lead.push_str(&format!(
+            "Cleared {} of {}. ",
+            format_bytes(freed),
+            classes.join(" and ")
+        ));
+    }
+    lead.push_str(&match level {
+        Level::Ok if freed == 0 => {
+            format!("Back above the 10% target ({pct_free:.1}% free, {free}).")
+        }
+        Level::Ok => format!("{pct_free:.1}% free ({free})."),
+        Level::Soft | Level::Urgent => format!("Only {pct_free:.1}% free ({free})."),
+    });
+    match report {
+        Some(report) => notify::compose(id, title, &lead, report),
+        None => Notice {
+            id,
+            title,
+            body: lead,
+            actions: Vec::new(),
+        },
+    }
+}
+
+/// The forecast notice. The report's growth finding names the top grower.
+fn trend_notice(
+    id: String,
+    trend: &metrics::BurnTrend,
+    free_bytes: u64,
+    report: &Report,
+) -> Notice {
+    let rate = trend.burn_rate_bytes_per_day.unwrap_or(0.0).max(0.0);
+    let days = trend.days_to_full.map_or_else(
+        || "soon".to_owned(),
+        |days| format!("in ~{}", crate::core::vm::day_count(u64::from(days))),
+    );
+    let lead = format!(
+        "Full {days} at {}/day ({} free now).",
+        format_bytes(rate as u64),
+        format_bytes(free_bytes)
+    );
+    notify::compose(id, "diskspace — disk filling up".into(), &lead, report)
+}
+
 pub fn install(ctx: &Context) -> Result<()> {
     let plist_path = launch_agent_plist_path()?;
     // Build (or refresh) the .app bundle so macOS Background Items has metadata
     // and an icon to display. The launchd plist points at the bundle's binary.
-    let bin = bundle::ensure_bundle().context("creating DiskspaceWatch.app bundle")?;
+    let built = bundle::ensure_bundle().context("creating DiskspaceWatch.app bundle")?;
+    let bin = built.exe;
     let log_dir = state_dir()?;
     fs::create_dir_all(&log_dir)?;
     let stdout_log = log_dir.join("watch.stdout.log");
@@ -307,6 +458,16 @@ pub fn install(ctx: &Context) -> Result<()> {
         anyhow::bail!("launchctl load failed: {}", stderr.trim());
     }
 
+    // Ask for notification permission now, while the user is at the
+    // terminal, so the first real alert is not held behind the prompt.
+    let notifications = match &built.helper {
+        Ok(helper) => match crate::core::notify::authorize(helper) {
+            Ok(report) => format!("buttons: {}", report["authorization"]),
+            Err(error) => format!("buttons unavailable until permission is granted: {error:#}"),
+        },
+        Err(reason) => format!("plain text only: {reason}"),
+    };
+
     if ctx.json {
         println!(
             "{}",
@@ -317,6 +478,7 @@ pub fn install(ctx: &Context) -> Result<()> {
                 "interval_seconds": CHECK_INTERVAL_SECONDS,
                 "soft_pct_free": SOFT_PCT_FREE,
                 "urgent_pct_free": URGENT_PCT_FREE,
+                "notifications": notifications,
             }))?
         );
     } else {
@@ -337,6 +499,10 @@ pub fn install(ctx: &Context) -> Result<()> {
         println!(
             "     {}",
             ctx.style(&plist_path.display().to_string(), &dim)
+        );
+        println!(
+            "     {}",
+            ctx.style(&format!("notifications: {notifications}"), &dim)
         );
         println!();
         println!(
@@ -485,7 +651,40 @@ pub fn status(ctx: &Context) -> Result<()> {
 
 pub fn run(ctx: &Context) -> Result<()> {
     let scan_budget = watch_scan_budget();
-    run_with_scan_budget(ctx, &scan_budget)
+    let poster = notify::MacPoster {
+        helper: notify::own_helper(),
+    };
+    let effects = Effects {
+        clean: &|classes, env| autoclean::run(classes, true, Trigger::Watch, env),
+        // Never reads app containers: the watch has no permission prompt to show.
+        advise: &|cleaned, env| {
+            advise::gather(&advise::Sources {
+                env,
+                cleaned,
+                interactive: false,
+            })
+        },
+        poster: &poster,
+    };
+    run_with_scan_budget(ctx, &scan_budget, &effects)
+}
+
+fn level_for(pct_free: f32) -> Level {
+    if pct_free < URGENT_PCT_FREE {
+        Level::Urgent
+    } else if pct_free < SOFT_PCT_FREE {
+        Level::Soft
+    } else {
+        Level::Ok
+    }
+}
+
+fn pct_of(free_bytes: u64, total_bytes: u64) -> f32 {
+    if total_bytes > 0 {
+        (free_bytes as f64 / total_bytes as f64 * 100.0) as f32
+    } else {
+        100.0
+    }
 }
 
 fn watch_scan_budget() -> scanner::ScanBudget {
@@ -496,7 +695,11 @@ fn watch_scan_budget() -> scanner::ScanBudget {
     )
 }
 
-fn run_with_scan_budget(ctx: &Context, scan_budget: &scanner::ScanBudget) -> Result<()> {
+fn run_with_scan_budget(
+    ctx: &Context,
+    scan_budget: &scanner::ScanBudget,
+    effects: &Effects,
+) -> Result<()> {
     // FSEvents reports canonical paths (not aliases such as /var on macOS).
     let home = home_dir()?.canonicalize().context("resolving HOME")?;
     let data_dir = profile::data_dir();
@@ -508,11 +711,7 @@ fn run_with_scan_budget(ctx: &Context, scan_budget: &scanner::ScanBudget) -> Res
         .open(data_dir.join("watch.lock"))?;
     lock.try_lock().context("acquiring the watch tick lock")?;
     let (free_bytes, total_bytes) = df_free_and_total(&home).context("reading df")?;
-    let pct_free = if total_bytes > 0 {
-        (free_bytes as f64 / total_bytes as f64 * 100.0) as f32
-    } else {
-        100.0
-    };
+    let pct_free = pct_of(free_bytes, total_bytes);
 
     // Record the cheap whole-volume signal independently of scanner success. A
     // slow daily true-up must never create a blind spot in burn-rate history.
@@ -529,27 +728,58 @@ fn run_with_scan_budget(ctx: &Context, scan_budget: &scanner::ScanBudget) -> Res
     // enough for every tick). Advisory: it can notify below, never actuate.
     let trend = metrics::burn_trend(TREND_WINDOW_DAYS).unwrap_or_default();
 
-    let level = if pct_free < URGENT_PCT_FREE {
-        Level::Urgent
-    } else if pct_free < SOFT_PCT_FREE {
-        Level::Soft
-    } else {
-        Level::Ok
-    };
-
     let prior = load_state().unwrap_or_default();
     let now = chrono::Utc::now();
+    let mut notes: Vec<String> = Vec::new();
 
-    let should_notify = decide_notify(&prior, level, pct_free, now);
-
-    // Carry the notification bookkeeping forward: only advance it on a tick that
-    // actually notifies, so the re-nag timer/drop measure from the LAST real
-    // notification (not from every silent tick).
-    let (last_notified_ts, last_notified_pct) = if should_notify {
-        (Some(now), Some(pct_free))
-    } else {
-        (prior.last_notified_ts, prior.last_notified_pct)
+    // --- Safe-class auto-clean ----------------------------------------------
+    // Below the soft threshold, clear the classes the profile switches on (idle
+    // agent scratch and old agent tmp by default). Each removal gets a receipt
+    // inside autoclean::run. An unreadable profile switches it off this tick.
+    let (profile, classes) = match profile::load() {
+        Ok(profile) => {
+            let classes = autoclean::enabled_classes(&profile);
+            (profile, classes)
+        }
+        Err(error) => {
+            notes.push(format!("profile unreadable, auto-clean skipped: {error:#}"));
+            (profile::Profile::default(), Vec::new())
+        }
     };
+    let env = autoclean::Env {
+        profile: &profile,
+        home: &home,
+        ledger: &data_dir,
+        now: now.timestamp(),
+    };
+    let cleaned = should_autoclean(&classes, level_for(pct_free), prior.last_autoclean_ts, now)
+        .then(|| (effects.clean)(&classes, &env));
+    let last_autoclean_ts = if cleaned.is_some() {
+        Some(now)
+    } else {
+        prior.last_autoclean_ts
+    };
+    for outcome in cleaned.iter().flatten() {
+        if let Some(error) = &outcome.error {
+            notes.push(format!("auto-clean {}: {error}", outcome.class.slug()));
+        }
+    }
+    let freed: u64 = cleaned
+        .iter()
+        .flatten()
+        .map(ClassOutcome::removed_bytes)
+        .sum();
+    // Judge the level after the clean, so the notice reports what is left.
+    let (free_bytes, pct_free) = if freed > 0 {
+        let (free, total) = df_free_and_total(&home).context("reading df after auto-clean")?;
+        (free, pct_of(free, total))
+    } else {
+        (free_bytes, pct_free)
+    };
+    let level = level_for(pct_free);
+
+    // A clean always earns a notice, so nothing disappears unannounced.
+    let should_notify = decide_notify(&prior, level, pct_free, now) || freed > 0;
 
     // Forecast alert: the disk is still Ok but the trailing burn rate projects
     // it full within TREND_ALERT_DAYS_TO_FULL. Separate bookkeeping from the
@@ -557,11 +787,6 @@ fn run_with_scan_budget(ctx: &Context, scan_budget: &scanner::ScanBudget) -> Res
     // the urgent re-nag timers.
     let should_trend_notify =
         decide_trend_notify(level, trend.days_to_full, prior.last_trend_notified_ts, now);
-    let last_trend_notified_ts = if should_trend_notify {
-        Some(now)
-    } else {
-        prior.last_trend_notified_ts
-    };
 
     // --- Autonomous reclaim (gated) ----------------------------------------
     // Only when the user has turned on the standing opt-in AND we are urgent AND
@@ -612,6 +837,72 @@ fn run_with_scan_budget(ctx: &Context, scan_budget: &scanner::ScanBudget) -> Res
 
     let growth = growth_tick(&home, scan_budget, now, recorder.as_mut());
 
+    let critical = pct_free < notify::CRITICAL_PCT_FREE;
+    let mut noted = |result: Result<Posted>| match result {
+        Ok(posted) => Some(posted),
+        Err(error) => {
+            notes.push(format!("notification failed: {error:#}"));
+            None
+        }
+    };
+    let posted = should_notify
+        .then(|| {
+            noted(post(
+                &data_dir,
+                now.timestamp(),
+                critical,
+                effects.poster,
+                || {
+                    let report =
+                        (level != Level::Ok).then(|| (effects.advise)(cleaned.as_deref(), &env));
+                    let notice = level_notice(
+                        notify::new_id(now.timestamp()),
+                        level,
+                        pct_free,
+                        free_bytes,
+                        cleaned.as_deref().unwrap_or_default(),
+                        report.as_ref(),
+                    );
+                    (notice, report)
+                },
+            ))
+        })
+        .flatten();
+    let trend_posted = should_trend_notify
+        .then(|| {
+            noted(post(
+                &data_dir,
+                now.timestamp(),
+                false,
+                effects.poster,
+                || {
+                    let report = (effects.advise)(None, &env);
+                    let notice =
+                        trend_notice(notify::new_id(now.timestamp()), &trend, free_bytes, &report);
+                    (notice, Some(report))
+                },
+            ))
+        })
+        .flatten();
+    for note in &notes {
+        eprintln!("diskspace watch: {note}");
+    }
+
+    // Advance the cadence bookkeeping only for a notice that went out, so the
+    // re-nag timer and drop measure from the last one the user saw.
+    let notified = matches!(posted, Some(Posted::Sent(_)));
+    let (last_notified_ts, last_notified_pct) = if notified {
+        (Some(now), Some(pct_free))
+    } else {
+        (prior.last_notified_ts, prior.last_notified_pct)
+    };
+    let trend_notified = matches!(trend_posted, Some(Posted::Sent(_)));
+    let last_trend_notified_ts = if trend_notified {
+        Some(now)
+    } else {
+        prior.last_trend_notified_ts
+    };
+
     let new_state = WatchState {
         last_level: Some(level),
         last_ts: Some(now),
@@ -623,15 +914,9 @@ fn run_with_scan_budget(ctx: &Context, scan_budget: &scanner::ScanBudget) -> Res
         last_autoreclaim_ts,
         last_trend_notified_ts,
         last_trueup_failure_ts,
+        last_autoclean_ts,
     };
     save_state(&new_state).ok();
-
-    if should_notify {
-        notify(level, free_bytes, pct_free);
-    }
-    if should_trend_notify {
-        notify_trend(&trend, free_bytes);
-    }
 
     if ctx.json {
         println!(
@@ -641,12 +926,16 @@ fn run_with_scan_budget(ctx: &Context, scan_budget: &scanner::ScanBudget) -> Res
                 "pct_free": pct_free,
                 "free_bytes": free_bytes,
                 "total_bytes": total_bytes,
-                "notified": should_notify,
+                "notified": notified,
+                "posted": posted,
                 "advisory": advisory,
+                "autoclean": cleaned,
                 "autoreclaim": autoreclaim,
                 "trend": trend,
-                "trend_notified": should_trend_notify,
+                "trend_notified": trend_notified,
+                "trend_posted": trend_posted,
                 "growth": growth,
+                "notes": notes,
             }))?
         );
     } else if !ctx.quiet {
@@ -661,8 +950,24 @@ fn run_with_scan_budget(ctx: &Context, scan_budget: &scanner::ScanBudget) -> Res
             pct_free,
             crate::output::format_bytes(free_bytes),
             crate::output::format_bytes(total_bytes),
-            ctx.style(if should_notify { "  · notified" } else { "" }, &dim),
+            ctx.style(if notified { "  · notified" } else { "" }, &dim),
         );
+        if freed > 0 {
+            let items: usize = cleaned.iter().flatten().map(|o| o.removed.len()).sum();
+            println!(
+                "  {}",
+                ctx.style(
+                    &format!(
+                        "auto-clean: cleared {} across {items} item(s)",
+                        format_bytes(freed)
+                    ),
+                    &dim
+                )
+            );
+        }
+        if let Some(Posted::Held(gate)) = &posted {
+            println!("  {}", ctx.style(&format!("notice held: {gate:?}"), &dim));
+        }
         if let Some(note) = &advisory {
             println!("  {}", ctx.style(note, &dim));
         }
@@ -675,11 +980,7 @@ fn run_with_scan_budget(ctx: &Context, scan_budget: &scanner::ScanBudget) -> Res
                             "trend: filling at {}/day — full in ~{} day(s) at this rate{}",
                             crate::output::format_bytes(rate as u64),
                             days,
-                            if should_trend_notify {
-                                "  · notified"
-                            } else {
-                                ""
-                            }
+                            if trend_notified { "  · notified" } else { "" }
                         ),
                         &dim
                     )
@@ -988,98 +1289,6 @@ fn record_tick_with_budget(
     })
 }
 
-fn notify(level: Level, free_bytes: u64, pct_free: f32) {
-    let (title, body) = match level {
-        Level::Urgent => (
-            // Escalate the wording as free space craters, so a sustained slide
-            // reads as more alarming each re-nag instead of a flat repeat.
-            if pct_free < 2.0 {
-                "diskspace — disk CRITICALLY full".to_string()
-            } else {
-                "diskspace — disk is full".to_string()
-            },
-            format!(
-                "Only {:.1}% free ({}). Run `diskspace doctor` to free space safely.",
-                pct_free,
-                crate::output::format_bytes(free_bytes)
-            ),
-        ),
-        Level::Soft => (
-            "diskspace — disk getting low".to_string(),
-            format!(
-                "{:.1}% free ({}). Run `diskspace detect` to see what's cleanable.",
-                pct_free,
-                crate::output::format_bytes(free_bytes)
-            ),
-        ),
-        Level::Ok => (
-            "diskspace — disk recovered".to_string(),
-            format!(
-                "Back above the 10% target ({:.1}% free, {}). Nothing to do.",
-                pct_free,
-                crate::output::format_bytes(free_bytes)
-            ),
-        ),
-    };
-
-    deliver_notification(&title, &body);
-}
-
-/// Forecast notification: the disk is still Ok but the trailing burn rate
-/// projects it full within the alert horizon. Enriched with the top grower so
-/// the alert names a probable CAUSE, not just a date — reading the per-entry
-/// series is acceptable here because this fires at most once a day.
-fn notify_trend(trend: &metrics::BurnTrend, free_bytes: u64) {
-    let days = match trend.days_to_full {
-        Some(d) => d,
-        None => return,
-    };
-    let rate = trend.burn_rate_bytes_per_day.unwrap_or(0.0).max(0.0);
-    let grower = metrics::top_growers(TREND_WINDOW_DAYS, 1)
-        .ok()
-        .and_then(|g| g.into_iter().next())
-        .map(|g| {
-            format!(
-                " Top grower: {} (+{} this week).",
-                g.path.display(),
-                crate::output::format_bytes(g.delta_bytes)
-            )
-        })
-        .unwrap_or_default();
-    let title = "diskspace — disk filling up".to_string();
-    let body = format!(
-        "At the current rate ({}/day), the disk is full in ~{} day(s) ({} free now).{} Run `diskspace trend`.",
-        crate::output::format_bytes(rate as u64),
-        days,
-        crate::output::format_bytes(free_bytes),
-        grower
-    );
-    deliver_notification(&title, &body);
-}
-
-/// Deliver a desktop notification. macOS uses `osascript display notification`.
-/// On every other OS (Linux is the portable target) this is a graceful no-op:
-/// the watch tick still runs, records its measurement, and prints/JSON-emits its
-/// result — only the macOS-only GUI ping is skipped. `osascript` does not exist
-/// on Linux, so shelling out to it there would just be a silent failure anyway;
-/// we cfg it out so no macOS-only assumption leaks into the Linux build.
-#[cfg(target_os = "macos")]
-fn deliver_notification(title: &str, body: &str) {
-    // Keep quiet on failure — best-effort.
-    let escaped_title = title.replace('"', "'");
-    let escaped_body = body.replace('"', "'");
-    let script = format!(
-        r#"display notification "{}" with title "{}""#,
-        escaped_body, escaped_title
-    );
-    let _ = Command::new("osascript").arg("-e").arg(script).output();
-}
-
-/// Non-macOS graceful no-op (see the macOS variant above). The watch run
-/// recorder is the portable core and is NOT cfg-gated; only this GUI ping is.
-#[cfg(not(target_os = "macos"))]
-fn deliver_notification(_title: &str, _body: &str) {}
-
 fn launch_agent_plist_path() -> Result<PathBuf> {
     let home = home_dir()?;
     Ok(home
@@ -1210,7 +1419,202 @@ mod tests {
             last_autoreclaim_ts: None,
             last_trend_notified_ts: None,
             last_trueup_failure_ts: None,
+            last_autoclean_ts: None,
         }
+    }
+
+    // ---- safe-class auto-clean and actionable notices ----------------------
+
+    #[test]
+    fn autoclean_waits_for_the_soft_threshold_and_its_interval() {
+        let now = chrono::Utc::now();
+        let both = SafeClass::ALL;
+        assert!(!should_autoclean(&both, Level::Ok, None, now));
+        assert!(should_autoclean(&both, Level::Soft, None, now));
+        assert!(should_autoclean(&both, Level::Urgent, None, now));
+        assert!(!should_autoclean(&[], Level::Urgent, None, now));
+        let recent = Some(now - chrono::Duration::seconds(AUTOCLEAN_MIN_INTERVAL_SECS - 1));
+        assert!(!should_autoclean(&both, Level::Urgent, recent, now));
+        let stale = Some(now - chrono::Duration::seconds(AUTOCLEAN_MIN_INTERVAL_SECS));
+        assert!(should_autoclean(&both, Level::Urgent, stale, now));
+    }
+
+    #[test]
+    fn the_watch_clears_only_the_two_safe_classes_and_only_those_switched_on() {
+        let mut profile = profile::Profile::default();
+        profile.preferences.auto_clean_agent_scratch = true;
+        profile.preferences.auto_clean_agent_tmp = true;
+        assert_eq!(
+            autoclean::enabled_classes(&profile),
+            vec![SafeClass::AgentScratch, SafeClass::AgentTmp]
+        );
+        profile.preferences.auto_clean_agent_tmp = false;
+        assert_eq!(
+            autoclean::enabled_classes(&profile),
+            vec![SafeClass::AgentScratch]
+        );
+        // The defaults a fresh install gets.
+        let fresh: profile::Profile = serde_json::from_str("{}").unwrap();
+        assert_eq!(autoclean::enabled_classes(&fresh), SafeClass::ALL.to_vec());
+    }
+
+    #[derive(Default)]
+    struct FakePoster {
+        native_fails: bool,
+        posted: std::cell::RefCell<Vec<String>>,
+    }
+    impl Poster for FakePoster {
+        fn native(&self, notice: &Notice) -> Result<()> {
+            anyhow::ensure!(!self.native_fails, "not allowed");
+            self.posted
+                .borrow_mut()
+                .push(format!("native:{}", notice.title));
+            Ok(())
+        }
+        fn basic(&self, title: &str, _body: &str) -> Result<()> {
+            self.posted.borrow_mut().push(format!("basic:{title}"));
+            Ok(())
+        }
+    }
+
+    fn report_with(findings: Vec<crate::core::finding::Finding>) -> Report {
+        Report {
+            generated_at: chrono::Utc::now(),
+            free_bytes: None,
+            findings,
+            notes: Vec::new(),
+        }
+    }
+
+    fn plain_notice(id: &str) -> Notice {
+        Notice {
+            id: id.into(),
+            title: format!("t-{id}"),
+            body: String::new(),
+            actions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn snooze_and_the_gap_hold_a_notice_before_it_is_built() {
+        let base = TempBase::new("post-gate");
+        let poster = FakePoster::default();
+        let now = 1_000_000;
+        let built = std::cell::Cell::new(0);
+        let build = |id: &str| {
+            built.set(built.get() + 1);
+            (plain_notice(id), None)
+        };
+
+        let first = post(&base.path, now, false, &poster, || build("a")).unwrap();
+        assert!(matches!(first, Posted::Sent(notify::Delivered::Native)));
+
+        // Inside the minimum gap: held, and the report is never gathered.
+        let soon = post(&base.path, now + 60, false, &poster, || build("b")).unwrap();
+        assert!(matches!(soon, Posted::Held(notify::Gate::TooSoon { .. })));
+        assert_eq!(built.get(), 1);
+
+        // Critical free space overrides the gap.
+        let critical = post(&base.path, now + 120, true, &poster, || build("c")).unwrap();
+        assert!(matches!(critical, Posted::Sent(_)));
+
+        // Snoozed: held past the gap, until the snooze ends.
+        let mut store = notify::Store::load(&base.path).unwrap();
+        store.snoozed_until = Some(now + 86_400);
+        store.save(&base.path).unwrap();
+        let snoozed = post(&base.path, now + 3_600, false, &poster, || build("d")).unwrap();
+        assert!(matches!(
+            snoozed,
+            Posted::Held(notify::Gate::Snoozed { .. })
+        ));
+        let after = post(&base.path, now + 86_401, false, &poster, || build("e")).unwrap();
+        assert!(matches!(after, Posted::Sent(_)));
+
+        assert_eq!(built.get(), 3);
+        assert_eq!(
+            *poster.posted.borrow(),
+            ["native:t-a", "native:t-c", "native:t-e"]
+        );
+    }
+
+    #[test]
+    fn a_notice_with_buttons_is_recorded_before_it_posts_and_falls_back_to_text() {
+        let base = TempBase::new("post-record");
+        let poster = FakePoster {
+            native_fails: true,
+            ..FakePoster::default()
+        };
+        let report = report_with(Vec::new());
+        let notice = notify::compose("n1".into(), "t".into(), "lead", &report);
+        assert!(!notice.actions.is_empty());
+
+        let missing = post(&base.path, 10, false, &poster, || (notice.clone(), None));
+        assert!(
+            missing.is_err(),
+            "buttons without a record could never be checked"
+        );
+
+        let posted = post(&base.path, 20, false, &poster, || {
+            (notice.clone(), Some(report_with(Vec::new())))
+        })
+        .unwrap();
+        assert!(matches!(
+            posted,
+            Posted::Sent(notify::Delivered::Basic { .. })
+        ));
+        assert_eq!(*poster.posted.borrow(), ["basic:t"]);
+        let store = notify::Store::load(&base.path).unwrap();
+        assert!(store.resolve("n1", "snooze").is_ok());
+    }
+
+    #[test]
+    fn the_notice_says_what_was_cleared_and_never_offers_to_run_a_destructive_finding() {
+        use crate::core::finding::{Action, Finding, Safety};
+        let outcome = ClassOutcome {
+            class: SafeClass::AgentScratch,
+            applied: true,
+            found: Vec::new(),
+            removed: vec![autoclean::Item {
+                path: PathBuf::from("/x"),
+                bytes: 5 << 30,
+            }],
+            kept: Vec::new(),
+            error: None,
+        };
+        let vm = Finding {
+            id: "vm:orbstack".into(),
+            title: "OrbStack disk: 53.5 GB".into(),
+            bytes: 53 << 30,
+            safety: Safety::Destructive,
+            why: String::new(),
+            actions: vec![Action::new(
+                "Delete the OrbStack disk",
+                "diskspace vm delete orbstack",
+                Safety::Destructive,
+            )],
+            items: Vec::new(),
+            score: 0.0,
+        };
+        let report = report_with(vec![vm]);
+        let notice = level_notice(
+            "n".into(),
+            Level::Soft,
+            8.0,
+            40 << 30,
+            std::slice::from_ref(&outcome),
+            Some(&report),
+        );
+        assert_eq!(notice.title, "diskspace — disk getting low");
+        assert!(notice
+            .body
+            .starts_with("Cleared 5.0 GB of idle agent scratch. Only 8.0% free"));
+        assert!(notice.body.contains("OrbStack disk"));
+        let ids: Vec<&str> = notice.actions.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["review", "snooze", "handoff"]);
+
+        let recovered = level_notice("r".into(), Level::Ok, 12.0, 60 << 30, &[outcome], None);
+        assert_eq!(recovered.title, "diskspace — cleared 5.0 GB");
+        assert!(recovered.actions.is_empty());
     }
 
     // ---- decide_notify: the "silent slide" regression -----------------------
@@ -1596,8 +2000,26 @@ mod tests {
             quiet: true,
         };
 
+        // This Mac's real free space picks the level, so the effects are inert:
+        // nothing is cleared or posted whatever the level turns out to be.
+        let poster = FakePoster::default();
+        let cleared = std::cell::RefCell::new(Vec::new());
+        let clean = |classes: &[SafeClass], _: &autoclean::Env| {
+            cleared.borrow_mut().extend_from_slice(classes);
+            Vec::new()
+        };
+        let effects = Effects {
+            clean: &clean,
+            advise: &|_, _| report_with(Vec::new()),
+            poster: &poster,
+        };
+
         let started = std::time::Instant::now();
-        run_with_scan_budget(&ctx, &budget).unwrap();
+        run_with_scan_budget(&ctx, &budget, &effects).unwrap();
+        assert!(cleared
+            .borrow()
+            .iter()
+            .all(|class| SafeClass::ALL.contains(class)));
 
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
         assert!(home.join(".diskspace/watch_state.json").exists());
