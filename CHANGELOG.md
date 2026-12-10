@@ -4,6 +4,47 @@ All notable changes to `diskspace` are recorded here. Dates are `YYYY-MM-DD`.
 
 ## [Unreleased]
 
+### Added (smart notifications & auto-clean)
+
+- **`diskspace advise [--json] [--top N]`**: one read-only, ranked list of
+  findings. Each has a size, a safety level (`safe`, `review`, `destructive`,
+  `info`), the reason, and one to three exact commands. Sources: idle agent
+  scratch, old agent tmp, container and VM disks, idle model weights
+  (Hugging Face, Ollama, LM Studio; suggested only), fseventsd memory or CPU
+  runaway, the growth trend, and interactively the saved git plan, survey
+  caches and old `/private/tmp` files. A source that takes over 5 seconds is
+  named on stderr and in the notes.
+- **`diskspace vm` / `vm delete <engine>`**: OrbStack, Docker Desktop,
+  Colima, Podman and Claude's VM disks, with allocated size, running state and
+  last use. Running engines get their own prune commands; their images are
+  never touched. Deleting a stopped engine's image is `destructive`: it
+  rechecks that the engine is stopped and asks you to type its name, and
+  `--yes` does not skip that.
+- **`diskspace autoclean [--class …]`**: previews, or with `--yes` runs, the
+  two cleanups the watch may do on its own: idle agent scratch worktrees and
+  old agent tmp files. Each removal writes a receipt.
+- **Notifications with buttons**: `watch install` builds a native helper
+  inside `DiskspaceWatch.app` (ad-hoc signed) and asks for notification
+  permission. Notices offer "Clear X GB idle agent scratch", Review (opens
+  `diskspace advise` in Terminal), Snooze 24h, and Hand to agent (writes
+  `~/.diskspace/handoff.json` and copies a prompt). A click can only run what
+  its notice offered. Destructive findings have no button that runs them.
+  The notice falls back to `osascript` text when the helper can't post.
+- **Auto-clean in the watch**: below 10% free, at most every 30 minutes, the
+  watch clears the safe classes switched on by
+  `preferences.auto_clean_agent_scratch` and `auto_clean_agent_tmp` (both on
+  by default), then notifies "Cleared X GB". Notices respect snooze and a
+  10-minute gap, unless free space is under 2%.
+- **`diskspace watch preview --bundle-dir DIR`**: builds a throwaway bundle
+  and posts one real notice whose buttons only log.
+- New preferences: `vm_idle_days` (14), `model_idle_days` (30).
+
+### Fixed
+
+- A watch that was off or asleep for days asked fseventsd to replay days of
+  journal on its next tick. A cursor over an hour old now jumps to the
+  journal head, and the tick re-measures tracked folders within its budget.
+
 ## [0.13.0] - 2026-12-08
 
 ### Added (agentic dev bloat)

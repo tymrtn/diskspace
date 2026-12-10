@@ -139,7 +139,7 @@ diskspace watch status       # last check, level, threshold
 diskspace watch uninstall    # remove it
 ```
 
-Checks `df` every 5 minutes. **10% free** fires a soft macOS notification suggesting `diskspace detect`. **5% free** flips to urgent and recommends `doctor`. The agent ships as a Developer-ID-signed `.app` bundle (`DiskspaceWatch.app`) so System Settings → Login Items shows a real icon and identity, not a blank tile.
+Checks `df` every 5 minutes. Below **10% free** it clears idle agent scratch and old agent tmp on its own, then sends a notification with buttons for the rest (see [Smart notifications & auto-clean](#13-smart-notifications--auto-clean)). **5% free** flips to urgent and re-nags every 15 minutes. The agent ships as a Developer-ID-signed `.app` bundle (`DiskspaceWatch.app`) so System Settings → Login Items shows a real icon and identity, not a blank tile.
 
 Notifications are deduped via a state file — you don't get pinged every 5 minutes once you've already been told.
 
@@ -208,6 +208,46 @@ diskspace sweep --json --clean --yes           # recheck each one, then remove i
 Each run stores per-directory results in `~/.diskspace/sweep-cache.json`. The next run reads only directories whose modification time changed or that FSEvents reported (on macOS), and rereads everything at least once a day. `--fresh` ignores the cache.
 
 `--clean` previews by default. With `--yes`, each safe item is checked again just before removal: same inode, a fresh walk that ignores the cache and reads the first 8 KiB of every file (a private key or a SQLite or GGUF header means `keep`), still `safe`, and no open handles or working directories inside (via `lsof`). Removals bypass the airlock and are written to the receipts ledger. Removal is macOS-only for now.
+
+### 13. Smart notifications & auto-clean
+
+```bash
+diskspace advise                  # every finding, ranked: size, how safe, the exact command
+diskspace advise --json --top 20
+diskspace vm                      # container and VM disks: size, running or not, last use
+diskspace vm delete orbstack      # stopped engines only; you type the name to confirm
+diskspace autoclean               # preview the two cleanups the watch runs on its own
+diskspace autoclean --yes         # recheck each item, then remove it
+```
+
+`advise` is read-only. It ranks everything it can find by size, weighted by how safe the fix is, and gives each finding a safety level (`safe`, `review`, `destructive` or `info`), the reason, and one to three commands:
+
+- **Idle agent scratch** (Claude Code and Codex worktrees untouched for a day) and **old agent tmp** files. These are `safe`.
+- **Container and VM disks** for OrbStack, Docker Desktop, Colima, Podman and Claude's VM. A running engine gets its own tools (`docker system df`, `docker builder prune`, `docker system prune`, `podman system prune`), and diskspace never touches its disk image. A stopped engine unused for `preferences.vm_idle_days` (default 14) gets "delete the image" as a `destructive` action. That runs only from `diskspace vm delete`, which checks twice that the engine is stopped and asks you to type its name. `--yes` does not skip it. Colima and Podman are pointed at `colima delete` and `podman machine rm`.
+- **Model weights** in the Hugging Face, Ollama and LM Studio stores that nothing read for `preferences.model_idle_days` (default 30). These are only suggested, with `ollama rm` or `huggingface-cli delete-cache` where those exist.
+- **fseventsd** using more than 8 GB of memory or sustained CPU above 80%. The finding offers `sudo killall fseventsd` (launchd restarts it) or a reboot.
+- The week's **growth trend**, and interactively the saved **git plan**, regenerable caches from the last survey, and old files in `/private/tmp`.
+
+**Notifications with buttons.** `watch install` builds a small helper app inside `DiskspaceWatch.app` (compiled with the Xcode Command Line Tools, signed ad hoc) and asks macOS for notification permission once. Each notice then says what is wrong and carries buttons:
+
+- **Clear 12.3 GB idle agent scratch** runs that one safe cleanup and confirms with a notification.
+- **Review** opens Terminal on `diskspace advise`.
+- **Snooze 24h** holds notices for a day.
+- **Hand to agent** writes `~/.diskspace/handoff.json` (the findings plus the rules an agent must follow) and copies a prompt for your coding agent.
+
+A button can only run what its notice offered: the click is checked against the record saved when the notice went out. Destructive findings never get a button that runs them, so their route is always Review. Notices respect snooze and wait at least 10 minutes after the last one, unless free space is under 2%. When the helper can't post (no Command Line Tools, or permission denied), the notice goes out as plain `osascript` text that names `diskspace advise`.
+
+**Auto-clean.** Below the soft threshold, at most every 30 minutes, the watch clears the classes switched on in `profile.toml` before it notifies, and the notice starts with "Cleared X GB". Each removal goes to the receipts ledger with `auto: true`. Only these two classes ever run unattended:
+
+```toml
+[preferences]
+auto_clean_agent_scratch = true   # default
+auto_clean_agent_tmp = true       # default
+vm_idle_days = 14
+model_idle_days = 30
+```
+
+To see a real notification without installing anything, `diskspace watch preview --bundle-dir ~/diskspace-preview` builds a throwaway bundle there and posts one notice with this Mac's findings. Its buttons only log to that folder. Keep the folder out of `/tmp`, because macOS denies notification permission to apps there.
 
 ## Personalization
 
