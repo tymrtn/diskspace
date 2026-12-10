@@ -393,11 +393,17 @@ fn trend_notice(
     notify::compose(id, "diskspace — disk filling up".into(), &lead, report)
 }
 
-pub fn install(ctx: &Context) -> Result<()> {
+pub fn install(ctx: &Context, adhoc: bool) -> Result<()> {
     let plist_path = launch_agent_plist_path()?;
     // Build (or refresh) the .app bundle so macOS Background Items has metadata
     // and an icon to display. The launchd plist points at the bundle's binary.
-    let built = bundle::ensure_bundle().context("creating DiskspaceWatch.app bundle")?;
+    let signing = if adhoc {
+        bundle::Signing::AdHoc
+    } else {
+        bundle::Signing::Preferred
+    };
+    let built =
+        bundle::ensure_bundle_with(signing).context("creating DiskspaceWatch.app bundle")?;
     let bin = built.exe;
     let log_dir = state_dir()?;
     fs::create_dir_all(&log_dir)?;

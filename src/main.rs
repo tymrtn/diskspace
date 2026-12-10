@@ -343,7 +343,12 @@ enum GitAction {
 #[derive(Subcommand)]
 enum WatchAction {
     /// Install the launchd agent so diskspace checks disk pressure in the background
-    Install,
+    Install {
+        /// Sign the watch bundle ad hoc and never look in the keychain
+        /// (no Developer ID prompt; notifications still work locally)
+        #[arg(long)]
+        adhoc: bool,
+    },
     /// Remove the launchd agent
     Uninstall,
     /// Show whether the agent is installed/loaded and what the last check saw
@@ -574,7 +579,7 @@ fn main() -> Result<()> {
         }
         Some(Commands::Undo) => commands::undo::run(&ctx),
         Some(Commands::Watch { action }) => match action {
-            WatchAction::Install => commands::watch::install(&ctx),
+            WatchAction::Install { adhoc } => commands::watch::install(&ctx, adhoc),
             WatchAction::Uninstall => commands::watch::uninstall(&ctx),
             WatchAction::Status => commands::watch::status(&ctx),
             WatchAction::Run => commands::watch::run(&ctx),

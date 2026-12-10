@@ -54,10 +54,10 @@ pub struct Built {
 
 /// Build (or refresh) the watch app bundle. Returns the absolute path to the
 /// executable inside the bundle, which is what the launchd plist should call.
-pub fn ensure_bundle() -> Result<Built> {
+pub fn ensure_bundle_with(signing: Signing) -> Result<Built> {
     ensure_bundle_at(
         &bundle_root_path()?,
-        Signing::Preferred,
+        signing,
         &HelperSpec {
             bundle_id: crate::core::notify::HELPER_BUNDLE_ID,
             state_dir: None,
