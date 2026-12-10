@@ -125,11 +125,11 @@ fn save_plan(path: &Path, plan: &Plan) -> Result<()> {
     }
     let canonical = existing.canonicalize()?;
     for ancestor in canonical.ancestors() {
+        let is_bare_repo = ancestor.join("HEAD").is_file()
+            && ancestor.join("objects").is_dir()
+            && ancestor.join("refs").is_dir();
         ensure!(
-            !ancestor.join(".git").try_exists()?
-                && !(ancestor.join("HEAD").is_file()
-                    && ancestor.join("objects").is_dir()
-                    && ancestor.join("refs").is_dir()),
+            !ancestor.join(".git").try_exists()? && !is_bare_repo,
             "the plan directory is inside a Git repository"
         );
     }

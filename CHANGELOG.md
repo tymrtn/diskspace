@@ -4,6 +4,17 @@ All notable changes to `diskspace` are recorded here. Dates are `YYYY-MM-DD`.
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-12-10
+
+### Fixed
+- **Growth tracking works again.** The watch's growth recorder had failed every tick since late July with
+  "scan budget exhausted", so `trend` showed no growing folders and no burn rate. It now re-measures only the
+  folders FSEvents says changed, resumes an interrupted rescan on the next tick instead of starting over, and
+  saves partial progress when it runs out of time. On a large real home folder, ticks take 20–30 s.
+- `trend` lists top growing folders again and leaves known cleanups (receipts) out of the burn rate.
+- Old oversized state files are set aside as `.bak` on first run instead of being reloaded every tick.
+- The old auto-reclaim path no longer logs a failure every tick when a full scan cannot finish.
+
 ## [0.14.0] - 2026-12-10
 
 ### Added (smart notifications & auto-clean)
