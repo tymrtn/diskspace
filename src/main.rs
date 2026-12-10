@@ -206,6 +206,16 @@ enum Commands {
         #[command(subcommand)]
         action: GitAction,
     },
+    /// Preview the cleanups the watch runs on its own (idle agent scratch
+    /// worktrees, old agent tmp files); --yes rechecks each item and removes it
+    Autoclean {
+        /// Limit to one class (repeatable; default: both)
+        #[arg(long = "class", value_enum)]
+        classes: Vec<core::autoclean::SafeClass>,
+        /// Set when a notification button ran this (recorded on receipts)
+        #[arg(long, hide = true)]
+        from_notification: bool,
+    },
     /// Apply a previously-built plan by hash, re-validating every step LIVE first (phase 2)
     Apply {
         /// The plan hash printed by `diskspace plan`
@@ -501,6 +511,10 @@ fn main() -> Result<()> {
             GitAction::Plan { roots } => commands::git_prune::scan(roots, true, &ctx),
             GitAction::Prune => commands::git_prune::prune(&ctx),
         },
+        Some(Commands::Autoclean {
+            classes,
+            from_notification,
+        }) => commands::autoclean::run(classes, from_notification, &ctx),
         Some(Commands::Apply { plan_hash }) => commands::apply::run(&plan_hash, grant_ref, &ctx),
         Some(Commands::Guard { exec, need }) => {
             commands::guard::run(&exec, need.as_deref(), grant_ref, &ctx)

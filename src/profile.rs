@@ -78,6 +78,34 @@ pub struct Preferences {
     /// for this many hours and no process has a file open under it.
     #[serde(default = "default_agent_scratch_idle_hours")]
     pub agent_scratch_idle_hours: u64,
+    /// Below the soft threshold, `watch` removes idle agent scratch worktrees
+    /// on its own (each one rechecked first) and says what it cleared.
+    #[serde(default = "default_true")]
+    pub auto_clean_agent_scratch: bool,
+    /// Below the soft threshold, `watch` removes old, unopened files from the
+    /// agent tmp folders (`~/.claude/tmp`, `~/.codex/tmp`, …).
+    #[serde(default = "default_true")]
+    pub auto_clean_agent_tmp: bool,
+    /// A stopped VM or container engine unused this many days gets a
+    /// "delete the disk image" suggestion. Never acted on automatically.
+    #[serde(default = "default_vm_idle_days")]
+    pub vm_idle_days: u64,
+    /// Model weights not opened for this many days are suggested for removal.
+    /// Never acted on automatically.
+    #[serde(default = "default_model_idle_days")]
+    pub model_idle_days: u64,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_vm_idle_days() -> u64 {
+    14
+}
+
+fn default_model_idle_days() -> u64 {
+    30
 }
 
 fn default_pressure_threshold_gb() -> f32 {
@@ -117,6 +145,10 @@ impl Default for Preferences {
             grant_path: None,
             watch_autoreclaim: false,
             agent_scratch_idle_hours: default_agent_scratch_idle_hours(),
+            auto_clean_agent_scratch: true,
+            auto_clean_agent_tmp: true,
+            vm_idle_days: default_vm_idle_days(),
+            model_idle_days: default_model_idle_days(),
         }
     }
 }

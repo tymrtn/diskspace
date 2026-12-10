@@ -1,6 +1,7 @@
 pub mod agent_surface;
 pub mod airlock;
 pub mod apply;
+pub mod autoclean;
 pub mod check;
 pub mod classify;
 pub mod detect;

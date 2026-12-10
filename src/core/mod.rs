@@ -1,4 +1,5 @@
 pub mod airlock_store;
+pub mod autoclean;
 pub mod bundle;
 pub mod candidate;
 pub mod classify;

@@ -170,6 +170,16 @@ pub struct PruneResult {
     pub removed_worktrees: usize,
     pub removed_branches: usize,
     pub skipped: Vec<Skipped>,
+    /// Each removed worktree, with the blocks the plan measured for it.
+    pub removed: Vec<Removed>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Removed {
+    pub repo: PathBuf,
+    pub path: PathBuf,
+    pub scratch: bool,
+    pub bytes: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -190,10 +200,21 @@ pub enum Progress<'a> {
     Repo(&'a RepoReport),
 }
 
+/// How far below a glob's literal prefix a `**` may reach when finding the
+/// folders a scratch root names. Claude Code's are three levels down.
+const SCRATCH_SEARCH_DEPTH: usize = 6;
+
 /// Where agent scratch checkouts live and how long one must sit untouched.
 pub struct Scratch {
     roots: Vec<glob::Pattern>,
     idle: Duration,
+}
+
+/// One path component of a scratch root glob.
+enum Part {
+    Any,
+    Literal(String),
+    Name(glob::Pattern),
 }
 
 impl Scratch {
@@ -228,6 +249,87 @@ impl Scratch {
                 .iter()
                 .any(|root| root.matches_path_with(ancestor, options))
         })
+    }
+
+    /// The existing folders the roots name. The walk descends only into
+    /// folders that can still match and never into a match, so the
+    /// checkouts inside are not read.
+    pub fn existing_roots(&self) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        for root in &self.roots {
+            let mut parts = Vec::new();
+            for component in Path::new(root.as_str()).components().skip(1) {
+                let text = component.as_os_str().to_string_lossy();
+                parts.push(match text.as_ref() {
+                    "**" => Part::Any,
+                    text if !text.contains(['*', '?', '[']) => Part::Literal(text.to_owned()),
+                    text => match glob::Pattern::new(text) {
+                        Ok(pattern) => Part::Name(pattern),
+                        Err(_) => continue,
+                    },
+                });
+            }
+            find_matches(Path::new("/"), &parts, 0, &mut found);
+        }
+        found.sort();
+        found.dedup();
+        found
+    }
+}
+
+fn find_matches(dir: &Path, parts: &[Part], depth: usize, found: &mut Vec<PathBuf>) {
+    use std::os::unix::fs::MetadataExt as _;
+    let uid = rustix::process::geteuid().as_raw();
+    let Some((part, rest)) = parts.split_first() else {
+        // Another user's folder in a shared tmp is never our scratch.
+        if fs::metadata(dir).is_ok_and(|meta| meta.uid() == uid) {
+            found.push(dir.to_owned());
+        }
+        return;
+    };
+    if let Part::Literal(name) = part {
+        // A symlink is followed only when root or we own it, which covers
+        // `/tmp` and `/var` on macOS but not a link planted in a shared tmp.
+        let next = dir.join(name);
+        let trusted = fs::symlink_metadata(&next)
+            .is_ok_and(|meta| !meta.file_type().is_symlink() || [0, uid].contains(&meta.uid()));
+        if trusted && next.is_dir() {
+            find_matches(&next, rest, depth, found);
+        }
+        return;
+    }
+    if matches!(part, Part::Any) {
+        find_matches(dir, rest, depth, found);
+        if depth >= SCRATCH_SEARCH_DEPTH {
+            return;
+        }
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        // Not followed through symlinks, and never into another user's folder.
+        let ours = entry
+            .metadata()
+            .is_ok_and(|meta| meta.is_dir() && [0, uid].contains(&meta.uid()));
+        if !ours {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        match part {
+            Part::Any if name != ".git" && !SKIP_DIRS.contains(&name.as_ref()) => {
+                let path = entry.path();
+                // A folder already matched holds checkouts, not more roots.
+                if !found.iter().any(|root| path.starts_with(root)) {
+                    find_matches(&path, parts, depth + 1, found);
+                }
+            }
+            Part::Name(pattern) if pattern.matches(&name) => {
+                find_matches(&entry.path(), rest, depth, found);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -820,12 +922,30 @@ impl Repo {
             .collect()
     }
 
-    fn report(self, cwd: &Path, scratch: &Scratch, open: &OpenFiles) -> RepoReport {
+    fn report(
+        self,
+        cwd: &Path,
+        scratch: &Scratch,
+        scratch_only: bool,
+        open: &OpenFiles,
+    ) -> RepoReport {
         let now = SystemTime::now();
-        let indexes: Vec<_> = (0..self.worktrees.len()).collect();
+        let under_scratch = |checkout: &Checkout| {
+            scratch.contains(&checkout.path)
+                || checkout
+                    .path
+                    .canonicalize()
+                    .is_ok_and(|path| scratch.contains(&path))
+        };
+        let indexes: Vec<_> = (0..self.worktrees.len())
+            .filter(|&index| !scratch_only || (index > 0 && under_scratch(&self.worktrees[index])))
+            .collect();
         let mut worktrees = parallel(&indexes, |&index| {
             self.check_worktree(index, cwd, now, scratch, open)
         });
+        if scratch_only {
+            worktrees.retain(|item| item.scratch);
+        }
         if worktrees.iter().any(|item| item.reasons.is_empty()) {
             let links = parallel(&self.worktrees, read_links);
             for item in worktrees.iter_mut().filter(|item| item.reasons.is_empty()) {
@@ -837,9 +957,13 @@ impl Repo {
             .filter(|item| item.reasons.is_empty())
             .map(|item| item.path.as_path())
             .collect();
-        let branches = parallel(&self.branch_refs(), |&(name, reference)| {
-            self.check_branch(name, reference, &removable, now)
-        });
+        let branches = if scratch_only {
+            Vec::new()
+        } else {
+            parallel(&self.branch_refs(), |&(name, reference)| {
+                self.check_branch(name, reference, &removable, now)
+            })
+        };
         RepoReport {
             path: self.primary,
             common: self.common,
@@ -1194,6 +1318,22 @@ impl Inventory {
         scratch: &Scratch,
         progress: &mut dyn FnMut(Progress) -> Result<()>,
     ) -> Result<Self> {
+        Self::scan_scoped(roots, scratch, false, progress)
+    }
+
+    /// Inventory only the agent scratch checkouts: repositories are found
+    /// from the scratch roots rather than the code roots, and each report
+    /// holds just its scratch worktrees (no branches, no primary checkout).
+    pub fn scan_scratch(scratch: &Scratch) -> Result<Self> {
+        Self::scan_scoped(scratch.existing_roots(), scratch, true, &mut |_| Ok(()))
+    }
+
+    fn scan_scoped(
+        roots: Vec<PathBuf>,
+        scratch: &Scratch,
+        scratch_only: bool,
+        progress: &mut dyn FnMut(Progress) -> Result<()>,
+    ) -> Result<Self> {
         read_git(Path::new("."), &["--version"]).context("starting Git")?;
         let mut inventory = Self::default();
         for root in roots {
@@ -1246,7 +1386,7 @@ impl Inventory {
         })?;
         let open = OpenFiles::default();
         for repo in repos {
-            let report = repo.report(&cwd, scratch, &open);
+            let report = repo.report(&cwd, scratch, scratch_only, &open);
             progress(Progress::Repo(&report))?;
             inventory.repos.push(report);
         }
@@ -1257,6 +1397,15 @@ impl Inventory {
     }
 
     pub fn apply(&self, scratch: &Scratch) -> Result<PruneResult> {
+        self.apply_scoped(scratch, false)
+    }
+
+    /// Recheck and remove only idle agent scratch worktrees; never a branch.
+    pub fn apply_scratch(&self, scratch: &Scratch) -> Result<PruneResult> {
+        self.apply_scoped(scratch, true)
+    }
+
+    fn apply_scoped(&self, scratch: &Scratch, scratch_only: bool) -> Result<PruneResult> {
         let cwd = std::env::current_dir()?.canonicalize()?;
         let mut result = PruneResult::default();
         for report in &self.repos {
@@ -1264,12 +1413,18 @@ impl Inventory {
             for item in report
                 .worktrees
                 .iter()
-                .filter(|item| item.reasons.is_empty())
+                .filter(|item| item.reasons.is_empty() && (item.scratch || !scratch_only))
             {
                 let outcome = report.remove_worktree(item, &cwd, scratch);
                 if result.record(report, item.path.to_string_lossy().into_owned(), outcome) {
                     result.removed_worktrees += 1;
                     scratch_removed |= item.scratch;
+                    result.removed.push(Removed {
+                        repo: report.path.clone(),
+                        path: item.path.clone(),
+                        scratch: item.scratch,
+                        bytes: item.bytes,
+                    });
                 }
             }
             if scratch_removed {
@@ -1283,7 +1438,7 @@ impl Inventory {
             for item in report
                 .branches
                 .iter()
-                .filter(|item| item.reasons.is_empty())
+                .filter(|item| item.reasons.is_empty() && !scratch_only)
             {
                 let outcome = report.remove_branch(item);
                 if result.record(report, item.name.clone(), outcome) {
@@ -1426,5 +1581,80 @@ mod tests {
         }
         let relative = ["tmp/*".to_owned()];
         assert!(Scratch::new(&relative, Duration::ZERO, home).is_err());
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "diskspace-git-{tag}-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    fn run_git(dir: &Path, args: &[&str]) {
+        let output = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+    }
+
+    #[test]
+    fn existing_roots_stop_at_the_first_match_and_skip_other_folders() {
+        let base = temp_dir("roots");
+        let wanted = base.join("claude-501/proj/session/scratchpad");
+        fs::create_dir_all(wanted.join("wt/scratchpad")).unwrap();
+        fs::create_dir_all(base.join("other/proj/session/scratchpad")).unwrap();
+        fs::create_dir_all(base.join("claude-501/proj/node_modules/scratchpad")).unwrap();
+        let roots = [format!("{}/claude-*/**/scratchpad", base.display())];
+        let scratch = Scratch::new(&roots, Duration::ZERO, &base).unwrap();
+        assert_eq!(scratch.existing_roots(), [wanted]);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// The scratch-only scope reports and removes the idle scratch worktree
+    /// and nothing else: not the other worktree, the primary, or a branch.
+    #[test]
+    fn scratch_scope_removes_only_idle_scratch_worktrees() {
+        let base = temp_dir("scope");
+        let repo = base.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        fs::write(repo.join("README"), "x").unwrap();
+        run_git(&repo, &["add", "README"]);
+        run_git(&repo, &["commit", "-q", "-m", "init"]);
+        run_git(&repo, &["branch", "merged-topic"]);
+        let scratch_root = base.join("scratchpad");
+        fs::create_dir_all(&scratch_root).unwrap();
+        let idle = scratch_root.join("wt");
+        let other = base.join("elsewhere");
+        run_git(&repo, &["worktree", "add", "-q", "--detach", idle.to_str().unwrap()]);
+        run_git(&repo, &["worktree", "add", "-q", "--detach", other.to_str().unwrap()]);
+
+        let roots = [scratch_root.to_string_lossy().into_owned()];
+        let scratch = Scratch::new(&roots, Duration::ZERO, &base).unwrap();
+        let inventory = Inventory::scan_scratch(&scratch).unwrap();
+        assert_eq!(inventory.repos.len(), 1, "{inventory:?}");
+        let report = &inventory.repos[0];
+        assert!(report.branches.is_empty());
+        let paths: Vec<_> = report.worktrees.iter().map(|w| w.path.clone()).collect();
+        assert_eq!(paths, [idle.clone()]);
+        assert!(report.worktrees[0].reasons.is_empty(), "{report:?}");
+        assert!(report.worktrees[0].bytes.is_some());
+
+        let result = inventory.apply_scratch(&scratch).unwrap();
+        assert_eq!(result.removed_worktrees, 1, "{result:?}");
+        assert_eq!(result.removed_branches, 0);
+        assert_eq!(result.removed[0].path, idle);
+        assert!(!idle.exists());
+        assert!(other.join("README").exists());
+        let branches = read_git(&repo, &["branch", "--format=%(refname)"]).unwrap();
+        assert!(branches.contains("refs/heads/merged-topic"));
+        fs::remove_dir_all(&base).unwrap();
     }
 }

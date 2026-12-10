@@ -147,10 +147,64 @@ fn configured_roots() -> Result<Vec<PathBuf>> {
         .canonicalize()
         .context("resolving HOME")?;
     let mut roots = vec![PathBuf::from("/private/tmp")];
-    roots.extend(
-        [".codex/tmp", ".claude/tmp", ".hermes/tmp", ".openclaw/tmp"].map(|p| home.join(p)),
-    );
+    roots.extend(agent_roots(&home));
     Ok(roots)
+}
+
+/// The temporary folders coding agents keep under `$HOME`.
+pub(crate) fn agent_roots(home: &Path) -> Vec<PathBuf> {
+    [".codex/tmp", ".claude/tmp", ".hermes/tmp", ".openclaw/tmp"]
+        .map(|p| home.join(p))
+        .into()
+}
+
+/// One old temporary entry and the blocks it holds.
+#[derive(Debug, Serialize)]
+pub(crate) struct Swept {
+    pub(crate) path: PathBuf,
+    pub(crate) bytes: u64,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub(crate) struct Sweep {
+    pub(crate) found: Vec<Swept>,
+    pub(crate) removed: Vec<Swept>,
+    pub(crate) errors: Vec<String>,
+}
+
+/// List the old, unused entries under `roots` and, with `apply`, recheck and
+/// remove up to `limit` of them, largest first. `now` is unix seconds.
+pub(crate) fn sweep_roots(roots: &[PathBuf], now: i64, apply: bool, limit: usize) -> Result<Sweep> {
+    let _no_atime = NoAtime::enter()?;
+    let live = handles()?;
+    let candidates = collect(roots, now, &live);
+    let mut sweep = Sweep {
+        found: candidates
+            .iter()
+            .map(|candidate| Swept {
+                path: candidate.path(),
+                bytes: candidate.file.allocated_bytes,
+            })
+            .collect(),
+        ..Sweep::default()
+    };
+    if !apply {
+        return Ok(sweep);
+    }
+    for candidate in candidates.iter().take(limit) {
+        match recheck_and_remove(candidate, roots, now, &live) {
+            Ok(true) => sweep.removed.push(Swept {
+                path: candidate.path(),
+                bytes: candidate.file.allocated_bytes,
+            }),
+            Ok(false) => {}
+            Err(error) => sweep.errors.push(format!(
+                "{}: {error:#}",
+                candidate.path().to_string_lossy().escape_default()
+            )),
+        }
+    }
+    Ok(sweep)
 }
 
 fn open_dir(parent: impl std::os::fd::AsFd, name: &OsStr) -> rustix::io::Result<OwnedFd> {
