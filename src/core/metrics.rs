@@ -376,6 +376,17 @@ pub(crate) const STEP_MIN_BYTES: u64 = 2_000_000_000;
 /// 8-hour sleep implies 9 GB/day. The floor cleanly separates them.
 pub(crate) const STEP_MIN_RATE_BYTES_PER_DAY: f64 = 100_000_000_000.0; // 100 GB/day
 
+/// On a big volume, swap files, builds and sync move free space by a few GB
+/// every hour or two. A fixed 2 GB floor treats each of those as a regime
+/// change, so the fit restarts constantly and never spans long enough to give
+/// a rate. Scale the floor with the volume: 0.5% of its size (10 GB on 2 TB),
+/// never below [`STEP_MIN_BYTES`]. Churn under it stays in the fit as noise.
+pub(crate) const STEP_MIN_FRACTION_OF_TOTAL: f64 = 0.005;
+
+fn step_min_bytes(total_bytes: u64) -> u64 {
+    STEP_MIN_BYTES.max((total_bytes as f64 * STEP_MIN_FRACTION_OF_TOTAL) as u64)
+}
+
 /// Trailing-window whole-volume trend. Unlike [`Metrics`] (which fits the FULL
 /// df history), this restricts the fit to the last `window_days` AND to the
 /// samples since the most recent step discontinuity, so a one-time event (a
@@ -528,7 +539,7 @@ fn last_step_boundary(df: &[DfSample]) -> (usize, Option<i64>) {
     for i in (1..df.len()).rev() {
         let gap_days = (df[i].ts - df[i - 1].ts).num_milliseconds() as f64 / 86_400_000.0;
         let delta = df[i].free_bytes as i64 - df[i - 1].free_bytes as i64;
-        if delta.unsigned_abs() >= STEP_MIN_BYTES
+        if delta.unsigned_abs() >= step_min_bytes(df[i].total_bytes)
             && gap_days > 0.0
             && delta.unsigned_abs() as f64 / gap_days >= STEP_MIN_RATE_BYTES_PER_DAY
         {
@@ -1386,6 +1397,40 @@ mod tests {
     }
 
     #[test]
+    fn swap_sized_churn_on_a_big_volume_does_not_block_the_rate() {
+        // The live failure on a 2 TB Mac: a steady 4 GB/day fill with a
+        // +/-3 GB swap/build swing every three hours. With a fixed 2 GB step
+        // floor every swing reset the fit and `trend` never had a rate.
+        let base = TempBase::new("trend-churn");
+        let gb = 1_000_000_000u64;
+        let total = 2000 * gb;
+        let now = ts(2026, 12, 11);
+        let mut t = now - Duration::days(2);
+        let mut free = 150 * gb;
+        let mut tick = 0u64;
+        while t <= now {
+            let swing = if (tick / 36) % 2 == 1 { 3 * gb } else { 0 };
+            append_df_sample_in(base.path(), &df(t, free - swing, total)).unwrap();
+            t += Duration::minutes(5);
+            tick += 1;
+            free -= 4 * gb / 288;
+        }
+
+        let trend = burn_trend_in(base.path(), 7.0, now).unwrap();
+        assert_eq!(trend.since, None, "swap churn is not a step on 2 TB");
+        let rate = trend
+            .burn_rate_bytes_per_day
+            .expect("two days of samples must yield a rate despite the churn");
+        assert!(
+            (rate - 4.0 * gb as f64).abs() < 0.5 * gb as f64,
+            "the fill under the churn is ~4 GB/day, got {rate}"
+        );
+
+        // The same swing on a 256 GB volume is still a real step.
+        assert_eq!(step_min_bytes(256 * gb), STEP_MIN_BYTES);
+    }
+
+    #[test]
     fn step_boundary_ignores_gradual_change_across_long_gap() {
         // 3 GB of organic use across an 8-hour sleep gap: big delta, low
         // implied rate (~9 GB/day) — NOT a step, must not reset the fit.
@@ -1398,11 +1443,12 @@ mod tests {
         ];
         assert_eq!(last_step_boundary(&samples), (0, None));
 
-        // Same 3 GB inside five minutes (~864 GB/day implied): a step.
+        // Same 3 GB inside five minutes (~864 GB/day implied) on a volume
+        // small enough that 3 GB is above the churn floor: a step.
         let stepped = vec![
-            df(now - Duration::minutes(15), 100 * gb, 1000 * gb),
-            df(now - Duration::minutes(10), 97 * gb, 1000 * gb),
-            df(now - Duration::minutes(5), 96 * gb, 1000 * gb),
+            df(now - Duration::minutes(15), 100 * gb, 256 * gb),
+            df(now - Duration::minutes(10), 97 * gb, 256 * gb),
+            df(now - Duration::minutes(5), 96 * gb, 256 * gb),
         ];
         let (idx, step) = last_step_boundary(&stepped);
         assert_eq!(idx, 1, "segment starts after the sharp drop");

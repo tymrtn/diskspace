@@ -4,6 +4,13 @@ All notable changes to `diskspace` are recorded here. Dates are `YYYY-MM-DD`.
 
 ## [Unreleased]
 
+## [0.14.2] - 2026-12-11
+
+### Fixed
+- **`trend` gives a burn rate on busy Macs.** A fixed 2 GB step floor treated ordinary swap, build and sync swings as
+  one-time events, so the fit kept restarting and never spanned the half day it needs. The floor now scales with the
+  volume (0.5% of its size, never under 2 GB), so churn stays in the fit as noise and real jumps still reset it.
+
 ## [0.14.1] - 2026-12-10
 
 ### Fixed
