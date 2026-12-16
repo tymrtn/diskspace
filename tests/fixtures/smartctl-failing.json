@@ -1,0 +1,26 @@
+{
+ "smartctl": {
+  "exit_status": 8,
+  "messages": [
+   {"string": "SMART overall-health self-assessment test result: FAILED!", "severity": "error"}
+  ]
+ },
+ "device": {"name": "disk0", "type": "nvme", "protocol": "NVMe"},
+ "model_name": "SYNTHETIC NVME 1TB",
+ "serial_number": "FIXTURE-SERIAL-MUST-NOT-PRINT",
+ "firmware_version": "1.0",
+ "smart_status": {"passed": false, "nvme": {"value": 4}},
+ "nvme_smart_health_information_log": {
+  "critical_warning": 4,
+  "temperature": 51,
+  "available_spare": 100,
+  "available_spare_threshold": 10,
+  "percentage_used": 12,
+  "data_units_written": 39062500,
+  "power_cycles": 900,
+  "power_on_hours": 8000,
+  "unsafe_shutdowns": 30,
+  "media_errors": 17,
+  "num_err_log_entries": 40
+ }
+}

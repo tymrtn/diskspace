@@ -5,6 +5,8 @@ pub mod bundle;
 pub mod candidate;
 pub mod classify;
 pub mod cloud;
+#[cfg(target_os = "macos")]
+pub mod drive;
 pub mod finding;
 #[cfg(target_os = "macos")]
 pub mod fsevents;

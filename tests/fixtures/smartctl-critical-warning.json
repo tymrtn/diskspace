@@ -1,0 +1,19 @@
+{
+ "smartctl": {"exit_status": 8},
+ "device": {"name": "disk0", "type": "nvme", "protocol": "NVMe"},
+ "model_name": "SYNTHETIC NVME 1TB",
+ "firmware_version": "1.0",
+ "smart_status": {"passed": false, "nvme": {"value": 10}},
+ "nvme_smart_health_information_log": {
+  "critical_warning": 10,
+  "temperature": 84,
+  "available_spare": 100,
+  "available_spare_threshold": 10,
+  "percentage_used": 7,
+  "data_units_written": 20000000,
+  "power_on_hours": 3000,
+  "unsafe_shutdowns": 2,
+  "media_errors": 0,
+  "num_err_log_entries": 0
+ }
+}

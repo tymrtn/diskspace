@@ -280,6 +280,12 @@ enum Commands {
         #[arg(long, default_value = "10")]
         top: usize,
     },
+    /// Drive health: SMART verdict, wear, spare, errors, data written and the
+    /// write rate, a projected-life estimate, and a warranty hint for this Mac.
+    /// Read-only: no sudo, no network, never the serial number. Uses smartctl
+    /// (`brew install smartmontools`) when present, else macOS's own counters.
+    #[cfg(target_os = "macos")]
+    Health,
     /// Live TUI dashboard: free-space chart, burn rate, top growers (read-only).
     /// Interactive sibling of `trend` — agents should use `--json trend` instead.
     Top {
@@ -596,6 +602,8 @@ fn main() -> Result<()> {
             TmpAction::Dump { dry_run } => commands::tmp_cleanup::dump(dry_run, &ctx),
         },
         Some(Commands::Trend { window_days, top }) => commands::trend::run(window_days, top, &ctx),
+        #[cfg(target_os = "macos")]
+        Some(Commands::Health) => commands::health::run(&ctx),
         Some(Commands::Top { window_days, top }) => commands::top::run(window_days, top),
         Some(Commands::Status) => commands::status::run(&ctx),
         Some(Commands::Selfcheck { measurement }) => commands::selfcheck::run(measurement, &ctx),

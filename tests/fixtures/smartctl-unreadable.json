@@ -1,0 +1,8 @@
+{
+ "smartctl": {
+  "exit_status": 2,
+  "messages": [
+   {"string": "Smartctl open device: disk7 failed: No such device", "severity": "error"}
+  ]
+ }
+}

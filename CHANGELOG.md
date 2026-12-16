@@ -4,6 +4,25 @@ All notable changes to `diskspace` are recorded here. Dates are `YYYY-MM-DD`.
 
 ## [Unreleased]
 
+### Added
+- **`diskspace health` (macOS)**: each internal drive's model, capacity, protocol and firmware; the SMART verdict
+  with NVMe critical-warning bits in plain words; wear, spare against threshold, media and error-log counts, unsafe
+  shutdowns, power-on hours, temperature; data written with TB per power-on day and GB per hour; and a projected
+  life, labelled as an estimate, that says "too early" below 2% wear. Writes above 20 GB per power-on hour get a
+  note naming the likely causes (swap with its size now, logs and temp files, build caches, agent worktrees). A
+  warranty hint built from local facts gives the part number, a US-model flag for `LL/A`, the first-setup date and
+  where to check exact coverage. It never states coverage as fact. Read-only: no sudo, no network, and the serial
+  number appears nowhere, JSON included. `--json` supported.
+- Sources: `smartctl -j -a` when smartmontools is installed, valid JSON on a non-zero exit included. Without it,
+  macOS's `diskutil info -plist` still gives wear, spare, errors, hours, temperature and data written, and
+  `system_profiler` gives identity and the verdict. Nothing is ever installed for you.
+- `doctor` opens with one drive line per internal drive. `advise` lists a drive problem as a finding ranked above
+  everything else, with `diskspace health` and, for a failing drive, `tmutil startbackup`.
+- The watch checks the drives at most once a day (cached in `~/.diskspace/drive_health.json`) and notifies only
+  on SMART failure, a critical warning, spare below threshold, rising media errors, or wear at 80% or more. A
+  failing drive re-notifies daily, any other problem weekly. A healthy drive never notifies.
+- New macOS dependency: `plist`, to read `diskutil info -plist`.
+
 ## [0.14.2] - 2026-12-11
 
 ### Fixed

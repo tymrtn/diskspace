@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>DeviceIdentifier</key>
+	<string>disk0</string>
+	<key>Internal</key>
+	<true/>
+	<key>MediaName</key>
+	<string>APPLE SSD AP2048Z</string>
+	<key>SMARTStatus</key>
+	<string>Verified</string>
+	<key>Size</key>
+	<integer>2001111162880</integer>
+	<key>SolidState</key>
+	<true/>
+</dict>
+</plist>

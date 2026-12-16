@@ -11,6 +11,8 @@ pub mod explain;
 pub mod git_prune;
 pub mod grant_cmd;
 pub mod guard;
+#[cfg(target_os = "macos")]
+pub mod health;
 pub mod hunt;
 pub mod notify_cmd;
 pub mod plan;

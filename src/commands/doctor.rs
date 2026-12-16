@@ -244,6 +244,8 @@ pub fn run(
 
     if !ctx.json {
         render_intro(ctx, df_before, need_bytes, mode);
+        #[cfg(target_os = "macos")]
+        render_drive_health(ctx);
     }
 
     // Already enough? Bail early.
@@ -1503,6 +1505,34 @@ fn render_intro(ctx: &Context, free: u64, need: u64, mode: Mode) {
             },
         )
     );
+    println!();
+}
+
+/// One line per internal drive, so a failing drive is not mistaken for a
+/// full one.
+#[cfg(target_os = "macos")]
+fn render_drive_health(ctx: &Context) {
+    use crate::core::drive::{self, Status};
+    let bold = Style::new().bold();
+    let dim = Style::new().dim();
+    let label = ctx.style(&format!("{:<10}", "drive"), &bold);
+    match drive::read(false) {
+        Ok(report) => {
+            for disk in &report.drives {
+                let (status, line) = drive::summary(disk);
+                let style = match status {
+                    Status::Fail => Style::new().red().bold(),
+                    Status::Warn => Style::new().yellow(),
+                    Status::Ok | Status::Unknown => dim.clone(),
+                };
+                println!("  {label}  {}", ctx.style(&line, &style));
+            }
+        }
+        Err(error) => println!(
+            "  {label}  {}",
+            ctx.style(&format!("health unreadable: {error:#}"), &dim)
+        ),
+    }
     println!();
 }
 

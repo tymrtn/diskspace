@@ -124,6 +124,18 @@ pub fn gather(sources: &Sources) -> Report {
             Ok(finding) => findings.extend(finding),
             Err(error) => notes.push(format!("survey: {error:#}")),
         }
+        // The watch has its own once-a-day drive check, so only a person
+        // waiting gets a live read here.
+        #[cfg(target_os = "macos")]
+        match timed("drive health", &mut notes, || {
+            crate::core::drive::read(false)
+        }) {
+            Ok(report) => {
+                notes.extend(report.notes);
+                findings.extend(report.drives.iter().filter_map(crate::core::drive::finding));
+            }
+            Err(error) => notes.push(format!("drive health: {error:#}")),
+        }
         #[cfg(target_os = "macos")]
         {
             let scratch: Vec<&Path> = cleaned

@@ -79,6 +79,9 @@ crossterm = "0.28"
 # cannot land without review.
 [target.'cfg(target_os = "macos")'.dependencies]
 fsevent-sys = ">=4.1.0, <5"
+# `diskutil info -plist` is the only place macOS exposes the drive's SMART
+# counters without smartmontools.
+plist = "1"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }

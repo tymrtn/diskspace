@@ -15,6 +15,11 @@
 //!     days-to-full; a projection under 30 days sends a once-a-day forecast
 //!     alert (the slow-slide early warning), recommending `diskspace trend`.
 //!
+//! Once a day the tick also reads the internal drives' health (see
+//! [`crate::core::drive`]) and notifies only on a real problem: SMART failed,
+//! a critical warning, spare below threshold, a growing media-error count, or
+//! 80% of rated endurance used.
+//!
 //! Below the soft threshold the tick first clears the safe classes switched on
 //! in the profile (idle agent scratch and old agent tmp by default), at most
 //! once per [`AUTOCLEAN_MIN_INTERVAL_SECS`], with a receipt for each. Its
@@ -36,6 +41,8 @@ use crate::commands::advise;
 use crate::core::advise::Report;
 use crate::core::autoclean::{self, ClassOutcome, SafeClass, Trigger};
 use crate::core::bundle;
+#[cfg(target_os = "macos")]
+use crate::core::drive;
 use crate::core::metrics::{self, DfSample};
 use crate::core::notify::{self, Notice, Poster};
 use crate::core::rules;
@@ -265,12 +272,14 @@ fn should_autoclean(
     }
 }
 
-/// What a tick does beyond its own state files. Tests swap all three so a
-/// tick never deletes or posts anything real.
+/// What a tick does beyond its own state files. Tests swap them all so a
+/// tick never deletes, posts or reads a drive for real.
 struct Effects<'a> {
     clean: &'a dyn Fn(&[SafeClass], &autoclean::Env) -> Vec<ClassOutcome>,
     advise: &'a dyn Fn(Option<&[ClassOutcome]>, &autoclean::Env) -> Report,
     poster: &'a dyn Poster,
+    #[cfg(target_os = "macos")]
+    drives: &'a dyn Fn() -> Result<drive::Report>,
 }
 
 /// What became of a notice this tick.
@@ -659,6 +668,8 @@ pub fn run(ctx: &Context) -> Result<()> {
             })
         },
         poster: &poster,
+        #[cfg(target_os = "macos")]
+        drives: &|| drive::read(false),
     };
     run_with_scan_budget(ctx, &scan_budget, &effects)
 }
@@ -909,6 +920,10 @@ fn run_with_scan_budget(
             ))
         })
         .flatten();
+    #[cfg(target_os = "macos")]
+    let drive = Some(drive_tick(&data_dir, now, effects, &mut notes));
+    #[cfg(not(target_os = "macos"))]
+    let drive: Option<()> = None;
     for note in &notes {
         eprintln!("diskspace watch: {note}");
     }
@@ -958,6 +973,7 @@ fn run_with_scan_budget(
                 "trend_notified": trend_notified,
                 "trend_posted": trend_posted,
                 "growth": growth,
+                "drive": drive,
                 "notes": notes,
             }))?
         );
@@ -1025,8 +1041,112 @@ fn run_with_scan_budget(
                 )
             );
         }
+        #[cfg(target_os = "macos")]
+        if let Some(tick) = drive.as_ref().filter(|tick| !tick.alerts.is_empty()) {
+            let problems: Vec<&str> = tick
+                .alerts
+                .iter()
+                .map(|alert| alert.problem.text.as_str())
+                .collect();
+            println!(
+                "  {}",
+                ctx.style(
+                    &format!(
+                        "drive: {}{}",
+                        problems.join("; "),
+                        if matches!(tick.posted, Some(Posted::Sent(_))) {
+                            "  · notified"
+                        } else {
+                            ""
+                        }
+                    ),
+                    &dim
+                )
+            );
+        }
     }
     Ok(())
+}
+
+/// What the drive check did this tick.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Serialize)]
+struct DriveTick {
+    /// Whether this tick read the drives (once a day) or used the cache.
+    checked: bool,
+    alerts: Vec<drive::Alert>,
+    posted: Option<Posted>,
+}
+
+/// Read the drives at most once a day and notify only on a real problem.
+/// A held notice is retried on later ticks from the cached readings, so the
+/// drives are never read more often to deliver it.
+#[cfg(target_os = "macos")]
+fn drive_tick(
+    data_dir: &Path,
+    now: chrono::DateTime<chrono::Utc>,
+    effects: &Effects,
+    notes: &mut Vec<String>,
+) -> DriveTick {
+    let mut cache = drive::WatchCache::load(data_dir).unwrap_or_else(|error| {
+        notes.push(format!(
+            "drive health cache unreadable, starting over: {error:#}"
+        ));
+        drive::WatchCache::default()
+    });
+    let checked = cache.due(now);
+    if checked {
+        let read = (effects.drives)().map(|report| {
+            notes.extend(
+                report
+                    .notes
+                    .into_iter()
+                    .map(|note| format!("drive health: {note}")),
+            );
+            report.drives
+        });
+        cache.record(now, read);
+        if let Some(error) = &cache.error {
+            notes.push(format!("drive health: {error}"));
+        }
+    }
+    let posted = if cache.should_notify(now) {
+        let (title, body) = cache.notice();
+        match post(
+            data_dir,
+            now.timestamp(),
+            cache.failing(),
+            effects.poster,
+            || {
+                let notice = Notice {
+                    id: notify::new_id(now.timestamp()),
+                    title,
+                    body,
+                    actions: Vec::new(),
+                };
+                (notice, None)
+            },
+        ) {
+            Ok(posted) => Some(posted),
+            Err(error) => {
+                notes.push(format!("drive notification failed: {error:#}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if matches!(posted, Some(Posted::Sent(_))) {
+        cache.mark_notified(now);
+    }
+    if let Err(error) = cache.save(data_dir) {
+        notes.push(format!("drive health: {error:#}"));
+    }
+    DriveTick {
+        checked,
+        alerts: cache.alerts,
+        posted,
+    }
 }
 
 /// One line per top grower for the human watch output, `~`-relative.
@@ -1992,6 +2112,15 @@ mod tests {
             clean: &clean,
             advise: &|_, _| report_with(Vec::new()),
             poster: &poster,
+            #[cfg(target_os = "macos")]
+            drives: &|| {
+                Ok(drive::Report {
+                    drives: Vec::new(),
+                    mac: None,
+                    smartctl_installed: false,
+                    notes: Vec::new(),
+                })
+            },
         };
 
         let started = std::time::Instant::now();
@@ -2132,5 +2261,138 @@ mod tests {
             lines[0]
         );
         assert!(lines[1].contains("/private/tmp/big.dmg"), "{}", lines[1]);
+    }
+
+    // ---- the daily drive check ---------------------------------------------
+
+    #[cfg(target_os = "macos")]
+    fn drive_report(smartctl: &[u8]) -> drive::Report {
+        let (_, mut drives) =
+            drive::parse_system_profiler(include_bytes!("../../tests/fixtures/sysprof.json"))
+                .unwrap();
+        drive::apply_smartctl(&mut drives[0], smartctl).unwrap();
+        drive::Report {
+            drives,
+            mac: None,
+            smartctl_installed: true,
+            notes: Vec::new(),
+        }
+    }
+
+    /// Runs the drive check with `report` standing in for smartctl, counting
+    /// how often the drives are read.
+    #[cfg(target_os = "macos")]
+    struct DriveHarness {
+        base: TempBase,
+        poster: FakePoster,
+        reads: std::cell::Cell<u32>,
+        fixture: &'static [u8],
+    }
+
+    #[cfg(target_os = "macos")]
+    impl DriveHarness {
+        fn new(tag: &str, fixture: &'static [u8]) -> Self {
+            Self {
+                base: TempBase::new(tag),
+                poster: FakePoster::default(),
+                reads: std::cell::Cell::new(0),
+                fixture,
+            }
+        }
+
+        fn tick(&self, at: chrono::DateTime<chrono::Utc>) -> (DriveTick, Vec<String>) {
+            let read = || {
+                self.reads.set(self.reads.get() + 1);
+                Ok(drive_report(self.fixture))
+            };
+            let effects = Effects {
+                clean: &|_, _| Vec::new(),
+                advise: &|_, _| report_with(Vec::new()),
+                poster: &self.poster,
+                drives: &read,
+            };
+            let mut notes = Vec::new();
+            let tick = drive_tick(&self.base.path, at, &effects, &mut notes);
+            (tick, notes)
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_failing_drive_notifies_and_the_drives_are_read_once_a_day() {
+        let harness = DriveHarness::new(
+            "drive-failing",
+            include_bytes!("../../tests/fixtures/smartctl-failing.json"),
+        );
+        let now = chrono::Utc::now();
+        let (first, notes) = harness.tick(now);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(first.checked);
+        assert!(matches!(first.posted, Some(Posted::Sent(_))));
+        assert_eq!(
+            *harness.poster.posted.borrow(),
+            ["native:diskspace — drive failing"]
+        );
+
+        let (later, _) = harness.tick(now + chrono::Duration::hours(1));
+        assert!(!later.checked, "the cache answers within the day");
+        assert!(later.posted.is_none(), "already told");
+        assert_eq!(harness.reads.get(), 1);
+
+        let (next_day, _) = harness.tick(now + chrono::Duration::hours(24));
+        assert!(next_day.checked);
+        assert_eq!(harness.reads.get(), 2);
+        assert!(
+            matches!(next_day.posted, Some(Posted::Sent(_))),
+            "a failing drive is repeated daily"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_healthy_drive_is_checked_but_never_notified() {
+        let harness = DriveHarness::new(
+            "drive-healthy",
+            include_bytes!("../../tests/fixtures/smartctl-disk0.json"),
+        );
+        let (tick, notes) = harness.tick(chrono::Utc::now());
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(tick.checked);
+        assert!(tick.alerts.is_empty());
+        assert!(tick.posted.is_none());
+        assert!(harness.poster.posted.borrow().is_empty());
+        assert!(drive::WatchCache::path(&harness.base.path).exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_held_drive_notice_is_retried_from_the_cache_without_rereading() {
+        // A warning (not failing) waits behind the gap after another notice.
+        let harness = DriveHarness::new(
+            "drive-held",
+            include_bytes!("../../tests/fixtures/smartctl-disk0.json"),
+        );
+        let now = chrono::Utc::now();
+        let mut cache = drive::WatchCache::default();
+        let mut worn = drive_report(harness.fixture).drives;
+        worn[0].percentage_used = Some(85);
+        cache.record(now - chrono::Duration::hours(1), Ok(worn));
+        cache.save(&harness.base.path).unwrap();
+        let store = notify::Store {
+            last_posted: Some(now.timestamp()),
+            ..notify::Store::default()
+        };
+        store.save(&harness.base.path).unwrap();
+
+        let (held, _) = harness.tick(now);
+        assert!(matches!(held.posted, Some(Posted::Held(_))), "{held:?}");
+        let retry = now + chrono::Duration::seconds(notify::MIN_GAP_SECS);
+        let (sent, _) = harness.tick(retry);
+        assert!(matches!(sent.posted, Some(Posted::Sent(_))), "{sent:?}");
+        assert_eq!(harness.reads.get(), 0, "both ticks used the cached reading");
+        assert_eq!(
+            *harness.poster.posted.borrow(),
+            ["native:diskspace — drive needs attention"]
+        );
     }
 }

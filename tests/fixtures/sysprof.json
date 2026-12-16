@@ -1,0 +1,61 @@
+{
+ "SPHardwareDataType": [
+  {
+   "_name": "hardware_overview",
+   "activation_lock_status": "activation_lock_disabled",
+   "boot_rom_version": "18000.161.10",
+   "chip_type": "Apple M5 Max",
+   "machine_model": "Mac17,7",
+   "machine_name": "MacBook Pro",
+   "model_number": "Z1MN0017VLL/A",
+   "number_processors": "proc 18:6:0:12",
+   "os_loader_version": "18000.161.10",
+   "physical_memory": "128 GB",
+   "serial_number": "FIXTURE-SERIAL-MUST-NOT-PRINT"
+  }
+ ],
+ "SPNVMeDataType": [
+  {
+   "_items": [
+    {
+     "_name": "APPLE SSD AP2048Z",
+     "bsd_name": "disk0",
+     "detachable_drive": "no",
+     "device_model": "APPLE SSD AP2048Z",
+     "device_revision": "2973.120",
+     "device_serial": "FIXTURE-SERIAL-MUST-NOT-PRINT",
+     "partition_map_type": "guid_partition_map_type",
+     "removable_media": "no",
+     "size": "2 TB",
+     "size_in_bytes": 2001111162880,
+     "smart_status": "Verified",
+     "spnvme_trim_support": "Yes",
+     "volumes": [
+      {
+       "_name": "iSCPreboot",
+       "bsd_name": "disk0s1",
+       "iocontent": "Apple_APFS_ISC",
+       "size": "576.7 MB",
+       "size_in_bytes": 576716800
+      },
+      {
+       "_name": "Macintosh HD",
+       "bsd_name": "disk0s2",
+       "iocontent": "Apple_APFS",
+       "size": "2 TB",
+       "size_in_bytes": 1995165736960
+      },
+      {
+       "_name": "Recovery",
+       "bsd_name": "disk0s3",
+       "iocontent": "Apple_APFS_Recovery",
+       "size": "5.37 GB",
+       "size_in_bytes": 5368664064
+      }
+     ]
+    }
+   ],
+   "_name": "Apple SSD Controller"
+  }
+ ]
+}

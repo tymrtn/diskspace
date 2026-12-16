@@ -63,6 +63,7 @@ diskspace purge                   # permanently delete airlock contents
 diskspace status                  # show what's in the airlock
 diskspace trend                   # burn rate, days-to-full projection, top-growing paths
 diskspace top                     # live TUI dashboard of the same (q to quit)
+diskspace health                  # drive health: SMART, wear, write rate, projected life, warranty hint
 diskspace watch install           # background disk-pressure monitor (see below)
 ```
 
@@ -130,6 +131,8 @@ diskspace doctor --need 20G --yes
 ```
 
 End-to-end emergency recovery: refreshes the scan, picks the smallest safe set of candidates to hit the target, pressure-tests them, executes, reports `df` delta. Prefers reversible-then-purge when you have headroom; immediate-delete when space is critical.
+
+On macOS, doctor opens with one line per internal drive from [`diskspace health`](#14-drive-health-macos), so a failing drive shows up before any cleanup runs.
 
 ### 8. Watch (background monitor)
 
@@ -228,7 +231,7 @@ diskspace autoclean --yes         # recheck each item, then remove it
 - **Container and VM disks** for OrbStack, Docker Desktop, Colima, Podman and Claude's VM. A running engine gets its own tools (`docker system df`, `docker builder prune`, `docker system prune`, `podman system prune`), and diskspace never touches its disk image. A stopped engine unused for `preferences.vm_idle_days` (default 14) gets "delete the image" as a `destructive` action. That runs only from `diskspace vm delete`, which checks twice that the engine is stopped and asks you to type its name. `--yes` does not skip it. Colima and Podman are pointed at `colima delete` and `podman machine rm`.
 - **Model weights** in the Hugging Face, Ollama and LM Studio stores that nothing read for `preferences.model_idle_days` (default 30). These are only suggested, with `ollama rm` or `huggingface-cli delete-cache` where those exist.
 - **fseventsd** using more than 8 GB of memory or sustained CPU above 80%. The finding offers `sudo killall fseventsd` (launchd restarts it) or a reboot.
-- The week's **growth trend**, and interactively the saved **git plan**, regenerable caches from the last survey, and old files in `/private/tmp`.
+- The week's **growth trend**, and interactively the saved **git plan**, regenerable caches from the last survey, old files in `/private/tmp`, and any **drive problem** from `diskspace health` (macOS), which ranks above every byte count.
 
 **Notifications with buttons.** `watch install` builds a small helper app inside `DiskspaceWatch.app` (compiled with the Xcode Command Line Tools, signed ad hoc) and asks macOS for notification permission once. Each notice then says what is wrong and carries buttons:
 
@@ -250,6 +253,29 @@ model_idle_days = 30
 ```
 
 To see a real notification without installing anything, `diskspace watch preview --bundle-dir ~/diskspace-preview` builds a throwaway bundle there and posts one notice with this Mac's findings. Its buttons only log to that folder. Keep the folder out of `/tmp`, because macOS denies notification permission to apps there.
+
+### 14. Drive health (macOS)
+
+```bash
+diskspace health                  # every internal drive, plus a warranty hint for this Mac
+diskspace --json health           # the same for agents
+```
+
+`health` is read-only. It runs no sudo, makes no network calls and installs nothing. For each internal drive it shows:
+
+- **Identity**: model, capacity, protocol and firmware. The serial number is never printed, in JSON either.
+- **Verdict**: SMART passed or failed, with the NVMe critical-warning bits in plain words (spare below threshold, temperature, degraded reliability, read-only media, failed cache backup, unreliable persistent memory).
+- **Wear**: share of rated endurance used, available spare against the drive's threshold, media errors, error-log entries, unsafe shutdowns, power-on hours and power cycles, and temperature.
+- **Writes**: total data written, TB per power-on day and GB per power-on hour.
+- **Projected life**, labelled as an estimate: the wear rate so far extended to 100%, in power-on years and, when the setup date allows it, in calendar years at this Mac's hours a day. Below 2% wear the drive reports too coarsely to extrapolate, so it says "too early to project".
+
+Writes above **20 GB per power-on hour** get a note: a 600 TBW drive at that rate uses its rated endurance in about 30,000 hours, well inside a Mac's life. The note names the usual causes, which are swap (with the amount in use now), runaway logs and temp files, build caches, and agent worktrees.
+
+The warranty hint reads only local facts: the model, the part number (`LL/A` means a US model), and the date this Mac was first set up (from `/var/db/.AppleSetupDone`). It never states coverage as fact. It gives the date a 1-year limited warranty would run to if the Mac was bought on its setup day, notes that consumer law can add more, and points to System Settings → General → AppleCare & Warranty or [checkcoverage.apple.com](https://checkcoverage.apple.com).
+
+**Sources.** With [smartmontools](https://www.smartmontools.org) installed (`brew install smartmontools`), `health` reads `smartctl -j -a`, including its JSON when smartctl exits non-zero because one log page failed. Without it, macOS's own `diskutil info -plist` still supplies wear, spare, errors, hours, temperature and data written, but no critical-warning byte, and `system_profiler` supplies identity and the SMART verdict. `health` says which source each drive came from and how to get the rest.
+
+**Watch.** The watch reads the drives at most once a day and caches the result in `~/.diskspace/drive_health.json`. It notifies only on a real problem: SMART failed, a critical warning, spare below threshold, a rise in media errors, or wear at 80% or more. A failing drive re-notifies daily and any other problem weekly, while it lasts. A healthy drive never sends a notification.
 
 ## Personalization
 
