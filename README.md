@@ -21,7 +21,7 @@ One binary. No GUI. No cloud. No telemetry. Code-signed and notarized. PolyForm 
 
 ## The problem
 
-Every dev Mac accumulates hundreds of GB in DerivedData, node_modules, Docker volumes, Homebrew caches, browser caches, and on-device AI models that silently re-download themselves. Existing tools are either too blunt (nuke everything), too manual (scroll through a list), or too dumb (no awareness of what you actually use).
+Every dev Mac accumulates hundreds of GB in DerivedData, node_modules, Docker volumes, Homebrew caches, browser caches, and on-device AI models that silently re-download themselves. Coding agents make it worse: every Claude Code or Codex run can leave a full worktree, scratch directory and build cache behind. Existing tools are either too blunt (nuke everything), too manual (scroll through a list), or too dumb (no awareness of what you actually use).
 
 `diskspace` finds *your* candidates — informed by your profile, usage patterns, and pressure-test results — and only acts on them reversibly. Bytes that come back automatically (caches, build artifacts) get treated differently from bytes that don't (downloads, project state).
 
@@ -67,7 +67,7 @@ diskspace health                  # drive health: SMART, wear, write rate, proje
 diskspace watch install           # background disk-pressure monitor (see below)
 ```
 
-> **Command rename (this release):** `scan` now means the long-tail sweep for big uncharted directories (formerly `hunt`); the broad categorized walk of `$HOME` is now `survey`. `inspect` replaces `explain`. The old names `hunt` and `explain` still work as aliases.
+> `hunt` and `explain` still work as aliases for `scan` and `inspect`.
 
 ## How it works
 
@@ -384,9 +384,13 @@ Rules live in [`rules/builtin.yaml`](rules/builtin.yaml). Currently **78 of 91**
 - **Velocity layer** — `diskspace trend` (burn rate, days-to-full, top growers) + slow-slide forecast alerts in `watch` ✓
 - **v0.12.0** — `diskspace top` live TUI, SwiftBar menu-bar plugin, built-in data-safety floor, recon-pipeline rename (survey/scan/inspect), notarized universal binary ✓
 - **v0.12.1–0.12.2** — `watch` no longer trips macOS Sequoia's "access data from other apps" prompt: **both** of its scan paths (the 5-minute churn walk *and* the urgent-threshold auto-reclaim scan) now prune other apps' sandbox containers (`~/Library/Containers`, `~/Library/Group Containers`), which it never reclaims from anyway. Interactive `detect`/`reclaim` still descend. ✓
+- **v0.13.0** — clears agentic dev bloat: idle agent worktrees, scratch dirs and build caches ✓
+- **v0.14.0–0.14.2** — `advise`, smart notifications with action buttons, auto-clean with receipts, growth tracking and burn rate on busy Macs ✓
+- **v0.15.0** — `diskspace health`: drive wear, write rate, projected life and a warranty hint ✓
+- **Next** — catch a single runaway file (e.g. a log growing hundreds of GB) and name the process writing it
 - **M11** — Time Machine local snapshots, per-version Xcode, Dropbox/iCloud advisor (suggestion-only), domain-specialized profiles
 
-See the [latest release](https://github.com/tymrtn/diskspace/releases/latest) for what's new, and [CHANGELOG.md](https://github.com/tymrtn/diskspace/releases) (releases page) for full history.
+See the [latest release](https://github.com/tymrtn/diskspace/releases/latest) for what's new, and [CHANGELOG.md](CHANGELOG.md) for full history.
 
 ## License
 
