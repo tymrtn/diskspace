@@ -4,6 +4,8 @@ All notable changes to `diskspace` are recorded here. Dates are `YYYY-MM-DD`.
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-17
+
 ### Added
 - **`diskspace health` (macOS)**: each internal drive's model, capacity, protocol and firmware; the SMART verdict
   with NVMe critical-warning bits in plain words; wear, spare against threshold, media and error-log counts, unsafe
